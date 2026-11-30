@@ -140,25 +140,13 @@ _start-builder() {
     start-builder memcached
     start-builder api
     start-builder api-proxy
-    if [[ "${BUILDER_TEST_STORAGE_BACKEND:-minio}" == seaweedfs ]]; then
-      start-builder seaweedfs
-    else
-      start-builder minio
-      # Allow MinIO's reconfigure hook to create the bucket.
-      sleep 8
-      configure-minio
-    fi
+    start-builder seaweedfs
 
     upload_github_keys
     local rv=$?
 
     echo "Builder Started: Navigate to http://localhost/#/pkgs/core to access the web UI."
-    if [[ "${BUILDER_TEST_STORAGE_BACKEND:-minio}" != seaweedfs ]]; then
-      echo "Minio login available at http://localhost:9000"
-      echo "Username: depot"
-      echo "Password: password"
-      echo "AWS-CLI ENVVARS have been set with these values"
-    fi
+    echo "SeaweedFS artifact storage is managed by builder-seaweedfs."
     # shellcheck disable=SC2320
     return $?
   fi
@@ -186,7 +174,10 @@ _load-if-not-loaded() {
     # since channel is never passed through 'svc_params' we are safe to pass
     # channel here. defaulting to 'stable' due to new *default* channel being
     # base where we do not yet have `habitat/builder-*` packages
-    hab svc load "$@" --channel stable
+    local channel=stable
+    # The new storage package is initially published to unstable.
+    if [[ "$pkg_ident" == habitat/builder-seaweedfs ]]; then channel=unstable; fi
+    hab svc load "$@" --channel "$channel"
   fi
 }
 load-if-not-loaded() { stop-on-failure _load-if-not-loaded "$@"; }
@@ -201,28 +192,16 @@ start-datastore() {
   fi
 }
 
-configure-minio() {
-  export AWS_ACCESS_KEY_ID="depot"
-  export AWS_SECRET_ACCESS_KEY="password"
-  if aws --endpoint-url http://localhost:9000 s3api list-buckets | grep "habitat-builder-artifact-store.default" >/dev/null; then
-    echo "Minio already configured"
-  else
-    echo "Creating bucket in Minio"
-    aws --endpoint-url http://localhost:9000 s3api create-bucket --bucket "habitat-builder-artifact-store.default"
-  fi
-}
-
 declare -A svc_params=(
   [api]="        -s at-once --bind memcached:builder-memcached.default"
   [api-proxy]="             --bind http:builder-api.default"
-  [minio]="      -s at-once"
   [seaweedfs]="  -s at-once"
   [memcached]="  -s at-once"
 )
 
 _stop-builder() {
   if [[ "$#" -eq 0 ]]; then
-    stop-builder api api-proxy datastore "${BUILDER_TEST_STORAGE_BACKEND:-minio}" memcached
+    stop-builder api api-proxy datastore seaweedfs memcached
     return $?
   fi
 
@@ -364,7 +343,7 @@ export -f psql
 
 # Cleanup any development touch files we laid down when checking to see if we could run NO_INSTALL_DEPS
 local_cleanup() {
-  for svc in api api-proxy datastore minio; do
+  for svc in api api-proxy datastore seaweedfs; do
     if [ -f "/src/components/builder-${svc}/cleanup" ]; then
       rm "/src/components/builder-${svc}/cleanup"
     fi
@@ -396,10 +375,10 @@ dev_docs() {
 		                              Experimental: api-proxy
 		  start-builder             - Start all services
 		  start-builder [SERVICE]   - Start specific service
-		                              Valid: api api-proxy datastore minio
+		                              Valid: api api-proxy datastore seaweedfs
 		  stop-builder              - Stop all services
 		  stop-builder [SERVICE]    - Stop specific service
-		                              Valid: api api-proxy datastore minio
+		                              Valid: api api-proxy datastore seaweedfs
 		  psql                      - Open psql shell to builder DB
 		  origin                    - Create core origin
 		  origin [ORIGIN]           - Create specified origin

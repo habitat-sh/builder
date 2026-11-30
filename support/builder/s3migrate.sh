@@ -89,8 +89,8 @@ setBucket() {
             bucket_name=$(curl -s localhost:9631/services/builder-api/"${i}" | jq .cfg.s3.bucket_name)
             if [[ -n $bucket_name ]]; then
                 echo ""
-                echo "We've detected your minio bucket configuration set to: ${bucket_name}!"
-                read -r -p "Would you like to use this minio bucket? [y/N] " response
+                echo "We've detected your seaweedfs bucket configuration set to: ${bucket_name}!"
+                read -r -p "Would you like to use this seaweedfs bucket? [y/N] " response
                 if [[ "$response" =~ ^([yY][eE][sS]|[yY])+$ ]]; then
                     echo "Setting bucket to ${bucket_name}"
                     bucket_name="${bucket_name//\"}"
@@ -107,11 +107,11 @@ setBucket() {
     fi
 
     # Check if bucket exists, if so create it, if not continue using existing bucket
-    if [ "${s3type}" == 'minio' ]; then
+    if [ "${s3type}" == 'seaweedfs' ]; then
         if checkBucket "${AWS_REGION}" "${bucket_name}" >/dev/null; then
             echo ""
             echo "Bucket: ${bucket_name} found!"
-            echo "WARNING: Specified bucket already exists in minio!"
+            echo "WARNING: Specified bucket already exists in seaweedfs!"
             echo ""
             read -r -p "Are you sure you would like to use this bucket? [y/N] " response
             if [[ "$response" =~ ^([yY][eE][sS]|[yY])+$ ]]; then
@@ -152,44 +152,24 @@ checkBucket() {
 }
 
 setRegion() {
-    # Sets the region used by the bucket
-    if [ "${s3type}" == 'minio' ]; then
-        sgroups=("default" "dev" "prod" "acceptance" "live" "blue" "green")
-        for i in "${sgroups[@]}"; do
-            if curl -s localhost:9631/services/builder-minio/"${i}" > /dev/null; then
-                minioIP=$(curl -s localhost:9631/services/builder-minio/"${i}" | jq .sys.ip)
-                echo ""
-                echo "We've detected your minio instance at: ${minioIP}!"
-                echo ""
-                read -r -p "Would you like to use this minio instance? [y/N] " response
-                if [[ "$response" =~ ^([yY][eE][sS]|[yY])+$ ]]; then
-                    echo "Setting endpoint to ${minioIP//\"}:9000"
-                    if curl -s localhost:9631/services/builder-minio/"${i}" | jq .cfg.use_ssl | grep "true"> /dev/null; then
-                        export AWS_REGION="https://${minioIP//\"}:9000"
-                    else
-                        export AWS_REGION="http://${minioIP//\"}:9000"
+    if [[ "$s3type" == seaweedfs ]]; then
+        for group in default dev prod acceptance live blue green; do
+            if service_config=$(curl -fsS "localhost:9631/services/builder-api/$group"); then
+                endpoint=$(jq -r '.cfg.s3.endpoint // empty' <<<"$service_config")
+                if [[ -n "$endpoint" ]]; then
+                    read -r -p "Use the configured SeaweedFS endpoint $endpoint? [y/N] " response
+                    if [[ "$response" =~ ^([yY][eE][sS]|[yY])+$ ]]; then
+                        export AWS_REGION="$endpoint"
+                        return
                     fi
-                    return
-                else
-                    echo ""
-                    echo "==========================================================="
-                    echo "Please enter the minio endpoint URI and press [ENTER]:"
-                    echo "(http://localhost:9000 || https://10.1.250.4:9000)"
-                    echo "==========================================================="
-                    read region_name
-                    export AWS_REGION=${region_name}
-                    return
                 fi
             fi
         done
+        read -r -p 'SeaweedFS endpoint URL (http://localhost:9000): ' region_name
+        export AWS_REGION="${region_name:-http://localhost:9000}"
     else
-        echo ""
-        echo "==========================================================="
-        echo "Please enter the region for your bucket and press [ENTER]:"
-        echo "(us-west-1 us-east-1 us-west-2 etc )"
-        echo "==========================================================="
-        read region_name
-        export AWS_REGION=${region_name}
+        read -r -p 'AWS region (for example us-east-1): ' region_name
+        export AWS_REGION="$region_name"
     fi
 }
 
@@ -200,7 +180,7 @@ putArtifacts() {
     REGION="${3}"
 
     # upload shellout
-    if [ "${s3type}" == 'minio' ]; then
+    if [ "${s3type}" == 'seaweedfs' ]; then
         echo ""
         s3-bulk-uploader -endpoint="${REGION}" -sourcedir="${DIR}" -bucket="${BUCKET}"
     else
@@ -291,18 +271,18 @@ welcome() {
     echo "###########################################################"
     echo "==========================================================="
     echo ""
-    echo "This tool will migrate all of the locally stored packages to s3/minio."
-    echo "You must have your AWS/Minio credentials configured on the system."
+    echo "This tool will migrate all of the locally stored packages to s3/seaweedfs."
+    echo "You must have your AWS/SeaweedFS credentials configured on the system."
     credsConfigured=false
-    if [ "$s3type" = "minio" ]; then
+    if [ "$s3type" = "seaweedfs" ]; then
         echo ""
-        echo "It looks like you specified a migration to minio!"
+        echo "It looks like you specified a migration to seaweedfs!"
         sgroups=("default" "dev" "prod")
         for i in "${sgroups[@]}"; do
-            if curl -s localhost:9631/services/builder-minio/"${i}" | jq .cfg.key_id > /dev/null; then
-                access_key_id=$(curl -s localhost:9631/services/builder-minio/default | jq .cfg.key_id)
-                secret_access_key=$(curl -s localhost:9631/services/builder-minio/default | jq .cfg.secret_key)
-                echo "We were able to detect your minio credentials!"
+            if curl -s localhost:9631/services/builder-seaweedfs/"${i}" | jq .cfg.key_id > /dev/null; then
+                access_key_id=$(curl -s localhost:9631/services/builder-seaweedfs/default | jq .cfg.key_id)
+                secret_access_key=$(curl -s localhost:9631/services/builder-seaweedfs/default | jq .cfg.secret_key)
+                echo "We were able to detect your seaweedfs credentials!"
                 echo "(ACCESS_KEY_ID) Username: ${access_key_id}"
                 echo "(SECRET ACCESS_KEY) Password: ${secret_access_key}"
                 echo ""
@@ -316,7 +296,7 @@ welcome() {
                         credCheck
                     fi
             else
-                echo "Minio will use whatever credentials you've configured it with."
+                echo "SeaweedFS will use whatever credentials you've configured it with."
                 echo "If those credentials don't match your aws credentials file, you"
                 echo "must specify those custom credentials."
                 credCheck
@@ -356,14 +336,14 @@ artifact_dir="/hab/svc/builder-api/data/pkgs"
 artifacts=()
 
 if [[ -z ${1:-} ]]; then
-    echo "Invalid Argument. Argument must be either 'minio' or 'aws'"
+    echo "Invalid Argument. Argument must be either 'seaweedfs' or 'aws'"
     exit 1
 fi
 
 case ${1} in
-    'minio')
-        echo "Starting migration to minio instance."
-        export s3type="minio"
+    'seaweedfs')
+        echo "Starting migration to seaweedfs instance."
+        export s3type="seaweedfs"
         installDeps
         welcome
         setRegion
@@ -381,7 +361,7 @@ case ${1} in
         getHarts "${artifact_dir}"
         time uploadHarts
     ;;
-    *) echo "Invalid argument. Arg must be 'minio' or 'aws'"
+    *) echo "Invalid argument. Arg must be 'seaweedfs' or 'aws'"
         exit 1
     ;;
 esac

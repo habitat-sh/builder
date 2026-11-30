@@ -3,11 +3,7 @@
 set -euo pipefail
 
 readonly channel='acceptance'
-readonly storage_backend=${1:-minio}
-case "$storage_backend" in
-  minio|seaweedfs) ;;
-  *) echo "Usage: $0 [minio|seaweedfs]" >&2; exit 1 ;;
-esac
+readonly storage_backend=seaweedfs
 
 # 10/11/2024: We need to use the most recent hab binary that is not yet in stable
 # to build against LTS without conflicts with existing stable packages

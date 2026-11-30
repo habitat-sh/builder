@@ -233,7 +233,7 @@ jobs:
   #
   # Motivation: the deployable components that wrap third-party binaries as
   # plain Habitat packages (builder-api-proxy, builder-memcached,
-  # builder-minio, builder-datastore) are invisible to any BlackDuck Detect
+  # builder-seaweedfs, builder-datastore) are invisible to any BlackDuck Detect
   # package-manager detector, since they have no Cargo.toml/package.json of
   # their own — Detect can't discover their dependencies by scanning source.
   #
@@ -272,7 +272,7 @@ jobs:
       # Query the public Builder API for the core-origin transitive
       # dependencies of this repo's top-level, deployable Habitat packages
       # (habitat/builder-api-proxy, habitat/builder-api,
-      # habitat/builder-memcached, habitat/builder-minio,
+      # habitat/builder-memcached, habitat/builder-seaweedfs,
       # habitat/builder-datastore) in the on-prem-base channel.
       - name: Generate Habitat package dependency SBOM fragment
         run: bash support/sbom/generate-habitat-pkg-deps.sh > habitat-pkg-deps.cdx.json

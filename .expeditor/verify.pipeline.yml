@@ -135,20 +135,6 @@ steps:
             - HAB_ORIGIN=habitat
             - HAB_STUDIO_SECRET_NODE_OPTIONS="--dns-result-order=ipv4first"
 
-  - label: "[functional] :linux: Builder API (SeaweedFS)"
-    command:
-      - .expeditor/scripts/verify/builder-api-functional.sh seaweedfs
-    artifact_paths:
-      - "logs/**/*"
-    expeditor:
-      executor:
-        docker:
-          privileged: true
-          environment:
-            - HAB_AUTH_TOKEN
-            - HAB_ORIGIN=habitat
-            - HAB_STUDIO_SECRET_NODE_OPTIONS="--dns-result-order=ipv4first"
-
   - label: "[build] :linux: builder-api-proxy"
     command:
       - hab origin key generate habitat

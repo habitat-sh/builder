@@ -14,7 +14,7 @@ This is the Habitat Builder repository - a public SaaS infrastructure for users 
 │   ├── builder-datastore/          # Data storage configuration
 │   ├── builder-db/                 # Database layer
 │   ├── builder-memcached/          # Caching configuration
-│   ├── builder-minio/              # Object storage
+│   ├── builder-seaweedfs/          # Object storage
 │   ├── builder-protocol/           # Protocol buffers definitions
 │   ├── builder-web/                # Frontend web application (TypeScript/Angular)
 │   ├── github-api-client/          # GitHub API integration

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs after Mocha and before fixture cleanup, in either S3 functional Studio.
+# Runs after Mocha and before fixture cleanup, in the SeaweedFS functional Studio.
 set -euo pipefail
 cd /src
 

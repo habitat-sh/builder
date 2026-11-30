@@ -170,7 +170,7 @@ async fn single_and_multipart_boundaries_use_the_existing_s3_client() {
                  2 * MULTIPART_PART_SIZE + 1]
     {
         let (endpoint, requests) = storage_server(Failure::None);
-        let handler = handler(S3Backend::Minio, endpoint);
+        let handler = handler(S3Backend::Seaweedfs, endpoint);
         let file = UploadFile::new(size);
         handler.upload(&file.0,
                        &"acme/test/1.0/20200101000000".parse().unwrap(),
@@ -200,7 +200,7 @@ async fn single_and_multipart_boundaries_use_the_existing_s3_client() {
 async fn multipart_part_and_completion_failures_abort_the_session() {
     for failure in [Failure::Part, Failure::Complete] {
         let (endpoint, requests) = storage_server(failure);
-        let handler = handler(S3Backend::Minio, endpoint);
+        let handler = handler(S3Backend::Seaweedfs, endpoint);
         let file = UploadFile::new(MULTIPART_PART_SIZE);
         let error = handler.upload(&file.0,
                                    &"acme/test/1.0/20200101000000".parse().unwrap(),
@@ -220,7 +220,7 @@ fn existing_s3_configuration_supports_custom_endpoints_without_changing_artifact
     use crate::{bldr_core::config::ConfigFile,
                 config::Config};
     for (name, endpoint, backend) in [("aws", "eu-west-1", S3Backend::Aws),
-                                      ("minio", "http://127.0.0.1:19090", S3Backend::Minio)]
+                                      ("seaweedfs", "http://127.0.0.1:19090", S3Backend::Seaweedfs)]
     {
         let config = Config::from_raw(&format!(
             r#"
@@ -246,14 +246,25 @@ fn existing_s3_configuration_supports_custom_endpoints_without_changing_artifact
         assert_eq!(config.artifactory.api_key, "existing-key");
         assert_eq!(config.artifactory.repo, "existing-repo");
     }
-    assert_eq!(Config::from_raw("").unwrap().s3.backend, S3Backend::Minio);
+    assert_eq!(Config::from_raw("").unwrap().s3.backend,
+               S3Backend::Seaweedfs);
 }
 
 #[test]
-fn aws_and_minio_signing_regions_are_unchanged() {
+fn removed_storage_backend_name_is_rejected() {
+    use crate::{bldr_core::config::ConfigFile,
+                config::Config};
+    assert!(Config::from_raw(
+        r#"[s3]
+backend = "minio""#
+    ).is_err());
+}
+
+#[test]
+fn aws_signing_region_is_unchanged_and_seaweedfs_uses_us_east_1() {
     for (backend, endpoint, expected_region) in
         [(S3Backend::Aws, "eu-west-1", "eu-west-1"),
-         (S3Backend::Minio, "http://127.0.0.1:9000", "minio_s3")]
+         (S3Backend::Seaweedfs, "http://127.0.0.1:9000", "us-east-1")]
     {
         let handler = handler(backend, endpoint.into());
         assert_eq!(handler.client.config().region().unwrap().as_ref(),
@@ -268,7 +279,7 @@ async fn live_seaweedfs_roundtrip_and_delete_for_single_and_multipart_uploads() 
     let endpoint = std::env::var("BUILDER_TEST_S3_ENDPOINT").expect("test endpoint");
     let bucket = format!("builder-sdk-{}", uuid::Uuid::new_v4());
     let handler =
-        S3Handler::new(S3Cfg { backend: S3Backend::Minio,
+        S3Handler::new(S3Cfg { backend: S3Backend::Seaweedfs,
                                endpoint,
                                key_id:
                                    std::env::var("BUILDER_TEST_S3_KEY_ID").expect("test access key"),

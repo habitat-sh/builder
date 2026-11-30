@@ -28,7 +28,7 @@ app_id = 5565
 webhook_secret = ""
 
 [s3]
-backend = "minio"
+backend = "seaweedfs"
 key_id = "depot"
 secret_key = "password"
 endpoint = "http://localhost:9000"

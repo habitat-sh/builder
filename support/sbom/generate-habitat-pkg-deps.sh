@@ -7,7 +7,7 @@
 #
 # Motivation: only components/builder-api is a Rust project (its SBOM is
 # generated separately via cargo-cyclonedx). The other deployable components
-# (builder-api-proxy, builder-memcached, builder-minio, builder-datastore)
+# (builder-api-proxy, builder-memcached, builder-seaweedfs, builder-datastore)
 # wrap third-party binaries packaged as Habitat "core" packages, which are
 # invisible to cargo tooling. This script captures those dependencies by
 # asking Builder directly for each top-level package's dependency tree, the
@@ -37,7 +37,7 @@ TOP_LEVEL_PACKAGES=(
   "habitat/builder-api-proxy"
   "habitat/builder-api"
   "habitat/builder-memcached"
-  "habitat/builder-minio"
+  "habitat/builder-seaweedfs"
   "habitat/builder-datastore"
 )
 
