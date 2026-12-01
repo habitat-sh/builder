@@ -287,9 +287,9 @@ Next, you will need to enter the studio inside the builder directory, install th
 ```shell
 hab studio enter
 hab pkg install results/core-hab*.hart
-hab pkg install core/seaweedfs --channel unstable
+hab pkg install core/seaweedfs
 for component in builder-api builder-api-proxy builder-datastore builder-seaweedfs; do
-  HAB_PREFER_LOCAL_CHEF_DEPS=true build components/$component
+  build components/$component
 done
 
 test-builder preserve

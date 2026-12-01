@@ -70,6 +70,7 @@ impl From<bldr_core::Error> for ConfigError {
 #[serde(rename_all = "lowercase")]
 pub enum S3Backend {
     Aws,
+    #[serde(alias = "minio")]
     Seaweedfs,
 }
 

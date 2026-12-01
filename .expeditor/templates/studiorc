@@ -25,29 +25,20 @@ hab pkg exec core/openssl openssl genrsa \
 
 echo "--- Creating log directory"
 mkdir -p logs
-# Exercise signed multipart uploads through Builder and SeaweedFS.
-export BUILDER_TEST_S3_MULTIPART=1
-export BUILDER_TEST_S3_ENDPOINT=http://127.0.0.1:19090
-export BUILDER_TEST_S3_BUCKET=builder-api-seaweedfs-ci
 export BUILDER_TEST_S3_KEY_ID=builder-api-ci
 export BUILDER_TEST_S3_SECRET_KEY=builder-api-ci-test-secret
 export AWS_ACCESS_KEY_ID=$BUILDER_TEST_S3_KEY_ID
 export AWS_SECRET_ACCESS_KEY=$BUILDER_TEST_S3_SECRET_KEY
 export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=""
 mkdir -p /hab/user/builder-seaweedfs/config
-cat >/hab/user/builder-seaweedfs/config/user.toml <<'TOML'
-bind_address = "127.0.0.1"
-bind_port = 19090
-bucket_name = "builder-api-seaweedfs-ci"
-key_id = "builder-api-ci"
-secret_key = "builder-api-ci-test-secret"
-[storage]
-volume_max = 8
-volume_size_limit_mb = 64
+# The package owns listener, bucket, and storage defaults; only credentials differ.
+cat >/hab/user/builder-seaweedfs/config/user.toml <<TOML
+key_id = "$BUILDER_TEST_S3_KEY_ID"
+secret_key = "$BUILDER_TEST_S3_SECRET_KEY"
 TOML
 chmod 0600 /hab/user/builder-seaweedfs/config/user.toml
-hab pkg install core/seaweedfs --channel unstable
-HAB_PREFER_LOCAL_CHEF_DEPS=true build /src/components/builder-seaweedfs \
+hab pkg install core/seaweedfs
+build /src/components/builder-seaweedfs \
   2>&1 | tee logs/builder-seaweedfs.build.log || exit $?
 # Load the exact package built by this job, even after subsequent builds.
 source /src/results/last_build.env
@@ -71,6 +62,24 @@ echo "--- SeaweedFS package checks"
 hab svc load "$seaweedfs_package"
 package_load_status=$?
 [[ "$package_load_status" -eq 0 ]] || exit "$package_load_status"
+# Read the effective service settings instead of duplicating package defaults.
+for ((attempt = 1; attempt <= 60; attempt++)); do
+  if [[ -f /hab/svc/builder-seaweedfs/config/service.json ]]; then break; fi
+  sleep 1
+done
+# Expand configuration variables inside the package process, not this shell.
+# shellcheck disable=SC2016
+storage_settings=$(hab pkg exec "$seaweedfs_package" bash -c '
+  set -euo pipefail
+  source /hab/svc/builder-seaweedfs/config/hook-helper.sh
+  load_config
+  printf "%s\n%s\n" "$s3_endpoint" "$bucket_name"
+')
+storage_settings_status=$?
+[[ "$storage_settings_status" -eq 0 ]] || exit "$storage_settings_status"
+mapfile -t storage_settings_values <<<"$storage_settings"
+export BUILDER_TEST_S3_ENDPOINT=${storage_settings_values[0]}
+export BUILDER_TEST_S3_BUCKET=${storage_settings_values[1]}
 components/builder-seaweedfs/tests/integration.sh \
   "$BUILDER_TEST_S3_ENDPOINT" "$BUILDER_TEST_S3_BUCKET" "$PWD/logs/sup.log"
 package_test_status=$?

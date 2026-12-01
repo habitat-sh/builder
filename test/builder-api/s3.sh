@@ -33,10 +33,10 @@ hab origin create s3test --url "$api" --auth bobo
 hab origin key upload s3test --url "$api" --auth bobo
 echo "--- Uploading the large artifact through Builder"
 hab pkg upload "$artifact" --url "$api" --auth bobo
-s3api head-object --bucket "$bucket" --key "$object_key"
-# This log is emitted by Builder's multipart implementation, not the AWS CLI.
-grep -F "S3Handler::multipart_upload started for s3_key: $object_key" logs/sup.log
-grep -E 'Multipart upload completed .*s3-large.* with 3 parts' logs/sup.log
+s3api head-object --bucket "$bucket" --key "$object_key" | tee "$workdir/object.json"
+# Check the multipart ETag's part count without relying on production log text.
+hab pkg exec core/jq-static jq -e \
+  '.ETag | endswith("-3\"")' "$workdir/object.json"
 
 echo "--- Downloading through Builder and verifying every byte"
 curl --fail --silent --show-error --max-time 120 \

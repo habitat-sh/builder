@@ -3,7 +3,6 @@
 set -euo pipefail
 
 readonly channel='acceptance'
-readonly storage_backend=seaweedfs
 
 # 10/11/2024: We need to use the most recent hab binary that is not yet in stable
 # to build against LTS without conflicts with existing stable packages
@@ -31,5 +30,4 @@ env HAB_NONINTERACTIVE=true \
     HAB_STUDIO_SUP=false \
     HAB_INTERNAL_BLDR_CHANNEL="${channel}" \
     HAB_STUDIO_SECRET_HAB_INTERNAL_BLDR_CHANNEL="${channel}" \
-    HAB_STUDIO_SECRET_BUILDER_TEST_STORAGE_BACKEND="$storage_backend" \
     hab studio enter

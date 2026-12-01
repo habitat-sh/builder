@@ -97,9 +97,7 @@ fi
 run_tests() {
   npm run mocha || return $?
   # Reuse the authenticated fixtures before successful-run cleanup removes them.
-  if [[ "${BUILDER_TEST_S3_MULTIPART:-0}" == 1 ]]; then
-    ./s3.sh || return $?
-  fi
+  ./s3.sh || return $?
 }
 
 if run_tests; then
