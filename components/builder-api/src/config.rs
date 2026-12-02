@@ -70,7 +70,8 @@ impl From<bldr_core::Error> for ConfigError {
 #[serde(rename_all = "lowercase")]
 pub enum S3Backend {
     Aws,
-    Minio,
+    #[serde(alias = "minio")]
+    Seaweedfs,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,18 +87,20 @@ pub struct S3Cfg {
 
 impl Default for S3Cfg {
     fn default() -> Self {
-        let endpoint =
-            env::var("MINIO_ENDPOINT").unwrap_or_else(|_| String::from("http://localhost:9000"));
-        let key_id = env::var("MINIO_ACCESS_KEY").unwrap_or_else(|_| String::from("depot"));
-        let secret_key = env::var("MINIO_SECRET_KEY").unwrap_or_else(|_| String::from("password"));
-        let bucket_name = env::var("MINIO_BUCKET_NAME").unwrap_or_else(|_| {
+        let endpoint = env::var("SEAWEEDFS_ENDPOINT").unwrap_or_else(|_| {
+                                                         String::from("http://localhost:9000")
+                                                     });
+        let key_id = env::var("SEAWEEDFS_ACCESS_KEY").unwrap_or_else(|_| String::from("depot"));
+        let secret_key =
+            env::var("SEAWEEDFS_SECRET_KEY").unwrap_or_else(|_| String::from("password"));
+        let bucket_name = env::var("SEAWEEDFS_BUCKET_NAME").unwrap_or_else(|_| {
                               String::from("habitat-builder-artifact-store.default")
                           });
 
         S3Cfg { key_id,
                 secret_key,
                 bucket_name,
-                backend: S3Backend::Minio,
+                backend: S3Backend::Seaweedfs,
                 endpoint }
     }
 }
@@ -429,7 +432,7 @@ mod tests {
         client_secret = "438223113eeb6e7edf2d2f91a232b72de72b9bdf"
 
         [s3]
-        backend = "minio"
+        backend = "seaweedfs"
         key_id = "AWSKEYIDORSOMETHING"
         secret_key = "aW5S3c437Key7hIn817s7o7a11yN457y70Wr173L1k37h15"
         endpoint = "http://localhost:9000"
@@ -504,7 +507,7 @@ mod tests {
 
         assert_eq!(config.ui.root, Some("/some/path".to_string()));
 
-        assert_eq!(config.s3.backend, S3Backend::Minio);
+        assert_eq!(config.s3.backend, S3Backend::Seaweedfs);
         assert_eq!(config.s3.key_id, "AWSKEYIDORSOMETHING");
         assert_eq!(config.s3.secret_key,
                    "aW5S3c437Key7hIn817s7o7a11yN457y70Wr173L1k37h15");

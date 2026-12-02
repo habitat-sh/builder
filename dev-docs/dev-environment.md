@@ -287,7 +287,8 @@ Next, you will need to enter the studio inside the builder directory, install th
 ```shell
 hab studio enter
 hab pkg install results/core-hab*.hart
-for component in builder-api builder-api-proxy builder-datastore builder-minio; do
+hab pkg install core/seaweedfs
+for component in builder-api builder-api-proxy builder-datastore builder-seaweedfs; do
   build components/$component
 done
 

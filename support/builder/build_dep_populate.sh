@@ -36,47 +36,24 @@ getLatest() {
 }
 
 setRegion() {
-    # Sets the region used by the bucket
-    if [[ "${s3type}" == 'minio' ]]; then
-        sgroups=("default" "dev" "prod" "acceptance" "live" "blue" "green")
-        for i in "${sgroups[@]}"; do
-            if curl -s localhost:9631/services/builder-minio/"${i}" > /dev/null; then
-                minioIP=$(curl -s localhost:9631/services/builder-minio/"${i}" | jq .sys.ip)
-                echo ""
-                echo "We've detected your minio instance at: ${minioIP}!"
-                echo ""
-                if promptUser "Would you like to use this minio instance?"; then
-                    # This pattern `//\"` strips the double quotes from an interpolated string.
-                    # we use this regularly throughout this script
-                    echo "Setting endpoint to ${minioIP//\"}:9000"
-                    if curl -s localhost:9631/services/builder-minio/"${i}" | jq .cfg.use_ssl | grep "true"> /dev/null; then
-                        AWS_REGION="https://$(strip_double_quotes "$minioIP"):9000"
-                        export AWS_REGION
-                    else
-                        AWS_REGION="http://$(strip_double_quotes "$minioIP"):9000"
-                        export AWS_REGION
+    if [[ "$s3type" == seaweedfs ]]; then
+        for group in default dev prod acceptance live blue green; do
+            if service_config=$(curl -fsS "localhost:9631/services/builder-api/$group"); then
+                endpoint=$(jq -r '.cfg.s3.endpoint // empty' <<<"$service_config")
+                if [[ -n "$endpoint" ]]; then
+                    read -r -p "Use the configured SeaweedFS endpoint $endpoint? [y/N] " response
+                    if [[ "$response" =~ ^([yY][eE][sS]|[yY])+$ ]]; then
+                        export AWS_REGION="$endpoint"
+                        return
                     fi
-                    return
-                else
-                    echo ""
-                    echo "==========================================================="
-                    echo "Please enter the minio endpoint URI and press [ENTER]:"
-                    echo "(http://localhost:9000 || https://10.1.250.4:9000)"
-                    echo "==========================================================="
-                    read -r region_name
-                    export AWS_REGION=${region_name}
-                    return
                 fi
             fi
         done
+        read -r -p 'SeaweedFS endpoint URL (http://localhost:9000): ' region_name
+        export AWS_REGION="${region_name:-http://localhost:9000}"
     else
-        echo ""
-        echo "==========================================================="
-        echo "Please enter the region for your bucket and press [ENTER]:"
-        echo "(us-west-1 us-east-1 us-west-2 etc )"
-        echo "==========================================================="
-        read -r region_name
-        export AWS_REGION=${region_name}
+        read -r -p 'AWS region (for example us-east-1): ' region_name
+        export AWS_REGION="$region_name"
     fi
 }
 
@@ -132,8 +109,8 @@ setBucket() {
             bucket_name=$(echo "$services" | jq .cfg.s3.bucket_name)
             if [[ -n $bucket_name ]]; then
                 echo ""
-                echo "We've detected your minio bucket configuration set to: ${bucket_name}!"
-                if promptUser "Would you like to use this minio bucket?"; then
+                echo "We've detected your seaweedfs bucket configuration set to: ${bucket_name}!"
+                if promptUser "Would you like to use this seaweedfs bucket?"; then
                     echo "Setting bucket to ${bucket_name}"
                     bucket_name="$(strip_double_quotes "$bucket_name")"
                     break
@@ -149,7 +126,7 @@ setBucket() {
     fi
 
     # Check if bucket exists
-    if [[ "${s3type}" == 'minio' ]]; then
+    if [[ "${s3type}" == 'seaweedfs' ]]; then
         if checkBucket; then
             echo ""
             echo "Configured bucket: ${bucket_name} has been verified!"
@@ -340,7 +317,7 @@ welcome() {
     echo "###########################################################"
     echo "==========================================================="
     echo ""
-    echo "This tool will scrape all the hart files from an s3 or minio"
+    echo "This tool will scrape all the hart files from an s3 or seaweedfs"
     echo "bucket and reingest them to populate build dep and tdep metadata"
     credsConfigured=false
 
@@ -367,17 +344,17 @@ welcome() {
         fi
     fi
 
-    if [[ "$s3type" = "minio" ]]; then
+    if [[ "$s3type" = "seaweedfs" ]]; then
         echo ""
-        echo "It looks like you specified an ingestion from minio!"
+        echo "It looks like you specified an ingestion from seaweedfs!"
 
         sgroups=("default" "dev" "prod")
         for i in "${sgroups[@]}"; do
-            if minio_output=$(curl -s localhost:9631/services/builder-minio/"${i}" ); then
-                access_key_id=$(echo "$minio_output" | jq .cfg.key_id)
-                secret_access_key=$(jq .cfg.secret_key <<< "$minio_output")
+            if seaweedfs_output=$(curl -s localhost:9631/services/builder-seaweedfs/"${i}" ); then
+                access_key_id=$(echo "$seaweedfs_output" | jq .cfg.key_id)
+                secret_access_key=$(jq .cfg.secret_key <<< "$seaweedfs_output")
                 echo ""
-                echo "We were able to detect your minio credentials!"
+                echo "We were able to detect your seaweedfs credentials!"
                 echo "(ACCESS_KEY_ID) Username: ${access_key_id}"
                 echo "(SECRET ACCESS_KEY) Password: ${secret_access_key}"
                 echo ""
@@ -393,7 +370,7 @@ welcome() {
                 fi
             else
                 echo ""
-                echo "Minio will use whatever credentials you've configured it with."
+                echo "SeaweedFS will use whatever credentials you've configured it with."
                 echo "If those credentials don't match your aws credentials file, you"
                 echo "must specify those custom credentials."
                 credCheck
@@ -410,9 +387,9 @@ bucket_name=""
 S3_BUCKET=""
 
 case ${1:-} in
-    'minio')
-        echo "Starting ingestion from minio instance."
-        s3type="minio"
+    'seaweedfs')
+        echo "Starting ingestion from seaweedfs instance."
+        s3type="seaweedfs"
         region_option="--endpoint-url"
         installDeps
         welcome
@@ -432,7 +409,7 @@ case ${1:-} in
         getHarts
         time uploadHarts
     ;;
-    *) echo "Invalid argument. Arg must be 'minio' or 'aws'"
+    *) echo "Invalid argument. Arg must be 'seaweedfs' or 'aws'"
         exit 1
     ;;
 esac

@@ -57,10 +57,12 @@ use crate::{bldr_core::metrics::CounterMetric,
             server::error::{Error,
                             Result}};
 
-// This const is equal to 6MB which is slightly above
-// the minimum limit for a multipart upload request
-// to s3. Any package over 6MB on upload will use this api
+// Objects at least 10 MiB use multipart uploads, with 10 MiB parts.
 const MINLIMIT: usize = 10240 * 1024;
+
+#[cfg(test)]
+#[path = "s3_tests.rs"]
+mod compatibility_tests;
 
 pub struct S3Handler {
     client: S3Client,
@@ -73,7 +75,10 @@ impl S3Handler {
     // any backend operations
     pub fn new(config: S3Cfg) -> Self {
         let (region_name, endpoint_url, force_path_style) = match config.backend {
-            S3Backend::Minio => ("minio_s3".to_owned(), Some(config.endpoint.to_string()), true),
+            S3Backend::Seaweedfs => {
+                // SigV4 signing region; the endpoint determines the storage location.
+                ("us-east-1".to_owned(), Some(config.endpoint.to_string()), true)
+            }
             S3Backend::Aws => (String::from_str(config.endpoint.as_str()).unwrap(), None, false),
         };
 
@@ -140,7 +145,7 @@ impl S3Handler {
 
         match request.send().await {
             Ok(object) => {
-                info!("Verified {} was written to minio!", object_key);
+                info!("Verified {} was written to S3 storage", object_key);
                 debug!("Head Object check returned: {:?}", object);
                 Ok(())
             }
@@ -510,7 +515,7 @@ mod test {
 
 // These tests exercise `S3Handler::download_stream` (the real, production streaming download
 // entry point used by builder-api's `download_package` handler) against a real -- if minimal --
-// local HTTP server standing in for S3/Minio, rather than mocking the AWS SDK itself. This is
+// local HTTP server standing in for S3/SeaweedFS, rather than mocking the AWS SDK itself. This is
 // what actually catches regressions in how the handler adapts a live `GetObject` response into a
 // byte stream, which purely synthetic, in-memory stream tests elsewhere cannot verify.
 #[cfg(test)]
@@ -527,7 +532,7 @@ mod download_stream_integration_tests {
     // a plain HTTP endpoint), then writes back the given raw response bytes verbatim before
     // closing the connection. This lets us simulate both a complete `GetObject` response and a
     // backend connection that closes before delivering as many bytes as it originally promised
-    // via `Content-Length`, without needing a real S3/Minio instance.
+    // via `Content-Length`, without needing a real S3/SeaweedFS instance.
     fn spawn_mock_server(response: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().expect("mock server local addr");
@@ -572,7 +577,7 @@ mod download_stream_integration_tests {
         S3Handler::new(S3Cfg { key_id: "test-key-id".to_string(),
                                secret_key: "test-secret-key".to_string(),
                                bucket_name: "test-bucket".to_string(),
-                               backend: S3Backend::Minio,
+                               backend: S3Backend::Seaweedfs,
                                endpoint })
     }
 

@@ -20,11 +20,20 @@ else
   exit 1
 fi
 
-mkdir -p /hab/user/builder-minio/config
-cat <<EOT > /hab/user/builder-minio/config/user.toml
-key_id = "depot"
-secret_key = "password"
+s3_endpoint=${BUILDER_TEST_S3_ENDPOINT:-${SEAWEEDFS_ENDPOINT:-http://localhost:9000}}
+s3_bucket=${BUILDER_TEST_S3_BUCKET:-${SEAWEEDFS_BUCKET_NAME:-habitat-builder-artifact-store.default}}
+s3_key_id=${BUILDER_TEST_S3_KEY_ID:-${SEAWEEDFS_ACCESS_KEY:-depot}}
+s3_secret_key=${BUILDER_TEST_S3_SECRET_KEY:-${SEAWEEDFS_SECRET_KEY:-password}}
+
+mkdir -p /hab/user/builder-seaweedfs/config
+if [[ ! -f /hab/user/builder-seaweedfs/config/user.toml ]]; then
+  cat <<EOT > /hab/user/builder-seaweedfs/config/user.toml
+key_id = "$s3_key_id"
+secret_key = "$s3_secret_key"
+bucket_name = "$s3_bucket"
 EOT
+  chmod 0600 /hab/user/builder-seaweedfs/config/user.toml
+fi
 
 mkdir -p /hab/user/builder-api/config
 cat <<EOT > /hab/user/builder-api/config/user.toml
@@ -60,6 +69,16 @@ app_id = $GITHUB_APP_ID
 [datastore]
 password = "$PGPASSWORD"
 port = 5433
+EOT
+
+cat <<EOT >> /hab/user/builder-api/config/user.toml
+
+[s3]
+backend = "seaweedfs"
+endpoint = "$s3_endpoint"
+bucket_name = "$s3_bucket"
+key_id = "$s3_key_id"
+secret_key = "$s3_secret_key"
 EOT
 
 mkdir -p /hab/user/builder-api-proxy/config

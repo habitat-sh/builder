@@ -25,25 +25,70 @@ hab pkg exec core/openssl openssl genrsa \
 
 echo "--- Creating log directory"
 mkdir -p logs
+export BUILDER_TEST_S3_KEY_ID=builder-api-ci
+export BUILDER_TEST_S3_SECRET_KEY=builder-api-ci-test-secret
+export AWS_ACCESS_KEY_ID=$BUILDER_TEST_S3_KEY_ID
+export AWS_SECRET_ACCESS_KEY=$BUILDER_TEST_S3_SECRET_KEY
+mkdir -p /hab/user/builder-seaweedfs/config
+# The package owns listener, bucket, and storage defaults; only credentials differ.
+cat >/hab/user/builder-seaweedfs/config/user.toml <<TOML
+key_id = "$BUILDER_TEST_S3_KEY_ID"
+secret_key = "$BUILDER_TEST_S3_SECRET_KEY"
+TOML
+chmod 0600 /hab/user/builder-seaweedfs/config/user.toml
+hab pkg install core/seaweedfs
+build /src/components/builder-seaweedfs \
+  2>&1 | tee logs/builder-seaweedfs.build.log || exit $?
+# Load the exact package built by this job, even after subsequent builds.
+source /src/results/last_build.env
+readonly seaweedfs_package=$pkg_ident
+# Build the current API before exercising this branch's multipart implementation.
+build /src/components/builder-api 2>&1 | tee logs/builder-api.build.log || exit $?
+build /src/components/builder-datastore 2>&1 | tee logs/builder-datastore.build.log || exit $?
 echo "--- Starting the supervisor"
 if pgrep hab-sup >/dev/null 2>&1; then
   echo "Before attempting to start a hab-sup a hab-sup process was found, exiting"
   exit 1
 fi
-env HAB_FUNC_TEST=1 hab sup run >logs/sup.log 2>&1 &
+env HAB_FUNC_TEST=1 hab sup run > >(tee logs/sup.log) 2>&1 &
 
 until hab svc status >/dev/null 2>&1; do
   echo "waiting for hab sup to start"
   sleep 1
 done
 
-echo "--- Starting builder"
+echo "--- SeaweedFS package checks"
+hab svc load "$seaweedfs_package"
+package_load_status=$?
+[[ "$package_load_status" -eq 0 ]] || exit "$package_load_status"
+# Read the effective service settings instead of duplicating package defaults.
+for ((attempt = 1; attempt <= 60; attempt++)); do
+  if [[ -f /hab/svc/builder-seaweedfs/config/service.json ]]; then break; fi
+  sleep 1
+done
+# Expand configuration variables inside the package process, not this shell.
+# shellcheck disable=SC2016
+storage_settings=$(hab pkg exec "$seaweedfs_package" bash -c '
+  set -euo pipefail
+  source /hab/svc/builder-seaweedfs/config/hook-helper.sh
+  load_config
+  printf "%s\n%s\n" "$s3_endpoint" "$bucket_name"
+')
+storage_settings_status=$?
+[[ "$storage_settings_status" -eq 0 ]] || exit "$storage_settings_status"
+mapfile -t storage_settings_values <<<"$storage_settings"
+export BUILDER_TEST_S3_ENDPOINT=${storage_settings_values[0]}
+export BUILDER_TEST_S3_BUCKET=${storage_settings_values[1]}
+components/builder-seaweedfs/tests/integration.sh \
+  "$BUILDER_TEST_S3_ENDPOINT" "$BUILDER_TEST_S3_BUCKET" "$PWD/logs/sup.log"
+package_test_status=$?
+[[ "$package_test_status" -eq 0 ]] || exit "$package_test_status"
 
-# This fixes the broken handlbars in stable builder with hab v2
-hab pkg install habitat/builder-api --channel stable
-cp /src/components/builder-api/habitat/config/config.toml $(hab pkg path habitat/builder-api)/config/
+echo "--- Builder API functional checks"
 
 start-builder
+startup_status=$?
+[[ "$startup_status" -eq 0 ]] || exit "$startup_status"
 
 while ! [ -f "/hab/svc/builder-api/files/builder-github-app.pem" ]; do
   echo "Waiting for builder-github-app.pem"
@@ -57,44 +102,10 @@ while hab svc status | grep --quiet down; do
   sleep 10
 done
 
-# lets put some data in the builder datastore and minio to verify migrations
+# Exercise CLI artifact upload, download, and deletion before the API suite.
 cp /src/test/builder-api/fixtures/rcpd-20200401201905.pub /hab/cache/keys/
 hab origin create rcpd -z bobo -u http://localhost:9636
 env RUST_LOG=debug hab pkg upload /src/test/builder-api/fixtures/rcpd-testapp-0.1.0-20200401202136-x86_64-linux.hart --url http://localhost:9636 --auth bobo
-
-# In most cases, these builds will be noise in the log files
-# Redirect the output into a file that is automatically uploaded
-# to buildkite so we can inspect if necessary
-echo "--- Building changed builder components"
-
-# NOTE: While building builder-api there is repeating error that can be
-# recognized by "Crypto error: No revisions found for bldr". We might be able
-# prevent it but things will self-correct and the script will continue.
-echo "--- Building builder-api"
-echo "Redirecting log output; See build artifact 'builder-api.build.log'"
-build-builder api >logs/builder-api.build.log 2>&1
-
-echo "--- Building builder-datastore"
-echo "Redirecting log output; See build artifact 'builder-datastore.build.log'"
-build-builder datastore >logs/builder-datastore.build.log 2>&1
-
-echo "--- Building builder-minio"
-echo "Redirecting log output; See build artifact 'builder-minio.build.log'"
-build-builder minio >logs/builder-minio.build.log 2>&1
-sleep 10
-
-echo "--- Waiting for services to start"
-while hab svc status | grep --quiet down; do
-  echo "Waiting for services to start..."
-  sleep 10
-done
-
-echo "--- Waiting for builder-github-app.pem to arrive"
-while ! [ -f "/hab/svc/builder-api/files/builder-github-app.pem" ]; do
-  echo "Waiting for builder-github-app.pem"
-  ls /hab/svc/builder-api/files
-  sleep 10
-done
 
 env RUST_LOG=debug hab pkg install rcpd/testapp -u http://localhost:9636 --channel unstable --auth bobo || {
   echo "ERROR: Failed to install rcpd/testapp package"
@@ -104,6 +115,6 @@ hab pkg uninstall rcpd/testapp
 hab pkg delete rcpd/testapp/0.1.0/20200401202136 -u http://localhost:9636 --auth bobo
 
 echo "--- :mocha: Running tests"
-test/builder-api/test.sh
+test/builder-api/test.sh || exit $?
 # Explicitly exit with the tests status, as we're in a studio at this point
 exit $?

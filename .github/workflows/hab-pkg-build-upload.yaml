@@ -31,8 +31,6 @@ jobs:
           filters: |
             builder-memcached:
               - 'components/builder-memcached/**'
-            builder-minio:
-              - 'components/builder-minio/**'
             builder-seaweedfs:
               - 'components/builder-seaweedfs/**'
             builder-datastore:

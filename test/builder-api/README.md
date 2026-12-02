@@ -40,7 +40,7 @@ package                                        type        desired  state  elaps
 habitat/builder-api/10315/20240913162802       standalone  up       up     88           45379  builder-api.default
 habitat/builder-api-proxy/9639/20240722052815  standalone  up       up     87           45385  builder-api-proxy.default
 habitat/builder-datastore/7795/20181018210336  standalone  up       up     121          45215  builder-datastore.default
-habitat/builder-minio/7764/20181006010221      standalone  up       up     74           45399  builder-minio.default
+habitat/builder-seaweedfs/7764/20181006010221      standalone  up       up     74           45399  builder-seaweedfs.default
 habitat/builder-memcached/9467/20220628111248  standalone  up       up     113          45318  builder-memcached.default
 ```
 
