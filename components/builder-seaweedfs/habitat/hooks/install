@@ -1,0 +1,237 @@
+#!/bin/bash
+set -euo pipefail
+exec 2>&1
+umask 0077
+
+# Habitat renders config_install before running this hook.
+source "{{pkg.svc_config_install_path}}/hook-helper.sh"
+export service_config="{{pkg.svc_config_install_path}}/service.json"
+chmod 0700 "{{pkg.svc_config_install_path}}"
+chmod 0600 "$service_config" "{{pkg.svc_config_install_path}}/s3.json"
+load_config
+
+migration_dir="{{pkg.svc_var_path}}/migration"
+migration_data="{{pkg.svc_data_path}}"
+migration_pid_file="{{pkg.svc_pid_file}}"
+
+migration_error() {
+  echo "ERROR: $*" >&2
+  return 1
+}
+
+migration_identity() {
+  jq -Sc '{source_endpoint: .migration.source_endpoint,
+           source_bucket: .migration.source_bucket, destination_bucket: .bucket_name}' "$service_config"
+}
+
+# Fresh installs and verified migrations may proceed; incomplete state fails closed.
+check_migration() {
+  if [[ -f "$migration_dir/complete.json" ]]; then
+    if [[ $(jq -Sc '.identity' "$migration_dir/complete.json") != "$(migration_identity)" ]]; then
+      migration_error "Migration marker belongs to a different source or bucket. Restore the original configuration."
+      return 1
+    fi
+    return 0
+  fi
+  if [[ $(jq -r '.migration.enabled' "$service_config") == true ]] ||
+     [[ -d $(jq -r '.migration.legacy_data_path' "$service_config") ]] ||
+     [[ -f "$migration_dir/in-progress.json" || -f "$migration_dir/failed" ]]; then
+    migration_error "MinIO migration is incomplete. Keep Builder stopped and rerun hab pkg install; see $migration_dir."
+    return 1
+  fi
+}
+
+source_s3api() (
+  # A separate credential scope prevents destination credentials reaching MinIO.
+  export AWS_ACCESS_KEY_ID="$source_key_id" AWS_SECRET_ACCESS_KEY="$source_secret_key"
+  unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ENDPOINT_URL AWS_ENDPOINT_URL_S3
+  case "$1" in
+    head-bucket|list-objects-v2|get-object) ;;
+    *) migration_error "Refusing a write to the MinIO source"; return 1 ;;
+  esac
+  aws --endpoint-url "$source_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@"
+)
+
+destination_s3api() {
+  aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@"
+}
+
+# Save JSON records rather than shell words: artifact keys may contain spaces.
+# Disable AWS auto-pagination and explicitly exhaust continuation tokens.
+migration_inventory() {
+  local side=$1 bucket=$2 output=$3 token="" next_token page="$migration_work/page.json"
+  local -a arguments
+  : >"$output.unsorted"
+  while true; do
+    arguments=(list-objects-v2 --bucket "$bucket" --max-keys 1000 --no-paginate)
+    if [[ -n "$token" ]]; then arguments+=(--continuation-token "$token"); fi
+    "${side}_s3api" "${arguments[@]}" >"$page"
+    jq -c '.Contents[]? | {Key, Size, ETag, LastModified}' "$page" >>"$output.unsorted"
+    if [[ $(jq -r '.IsTruncated // false' "$page") != true ]]; then break; fi
+    next_token=$(jq -r '.NextContinuationToken // empty' "$page")
+    if [[ -z "$next_token" || "$next_token" == "$token" ]]; then
+      migration_error "Invalid pagination response from $side"; return 1
+    fi
+    token=$next_token
+  done
+  jq -scS 'sort_by(.Key)' "$output.unsorted" >"$output"
+  rm -f "$output.unsorted"
+}
+
+copy_migration_objects() {
+  local object key source_hash destination_hash count=0 total field value
+  local -a upload
+  migration_inventory source "$source_bucket" "$migration_dir/source-manifest.json"
+  total=$(jq length "$migration_dir/source-manifest.json")
+  jq -c '.[]' "$migration_dir/source-manifest.json" >"$migration_work/objects.jsonl"
+  while IFS= read -r object; do
+    # A sentinel preserves trailing newlines through shell command substitution.
+    key=$(jq -r '.Key + "\u0001"' <<<"$object")
+    key=${key%$'\001'}
+    source_s3api get-object --bucket "$source_bucket" --key "$key" \
+      "$migration_work/source-object" >"$migration_work/metadata.json"
+    if [[ $(stat -c %s "$migration_work/source-object") != "$(jq -r '.Size' <<<"$object")" ]] ||
+       [[ $(jq -r '.ETag' "$migration_work/metadata.json") != "$(jq -r '.ETag' <<<"$object")" ]]; then
+      migration_error "MinIO changed during migration. Keep all API writers stopped."; return 1
+    fi
+    upload=("$migration_work/source-object" "s3://$bucket_name/$key" --only-show-errors)
+    for field in ContentType ContentEncoding ContentDisposition ContentLanguage CacheControl Expires; do
+      value=$(jq -r --arg field "$field" '.[$field] // empty' "$migration_work/metadata.json")
+      [[ -n "$value" ]] || continue
+      case "$field" in
+        ContentType) upload+=(--content-type "$value") ;;
+        ContentEncoding) upload+=(--content-encoding "$value") ;;
+        ContentDisposition) upload+=(--content-disposition "$value") ;;
+        ContentLanguage) upload+=(--content-language "$value") ;;
+        CacheControl) upload+=(--cache-control "$value") ;;
+        Expires) upload+=(--expires "$value") ;;
+      esac
+    done
+    upload+=(--metadata "$(jq -c '.Metadata // {}' "$migration_work/metadata.json")")
+    # High-level cp automatically uses multipart uploads for large artifacts.
+    aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 \
+      s3 cp "${upload[@]}"
+    destination_s3api get-object --bucket "$bucket_name" --key "$key" \
+      "$migration_work/destination-object" >"$migration_work/destination-metadata.json"
+    source_hash=$(sha256sum <"$migration_work/source-object")
+    destination_hash=$(sha256sum <"$migration_work/destination-object")
+    if [[ "$source_hash" != "$destination_hash" ]]; then
+      migration_error "Copied artifact failed SHA-256 verification; see $migration_dir/source-manifest.json"; return 1
+    fi
+    if [[ $(jq -Sc '.Metadata // {}' "$migration_work/metadata.json") != \
+          $(jq -Sc '.Metadata // {}' "$migration_work/destination-metadata.json") ]]; then
+      migration_error "Copied artifact metadata failed verification"; return 1
+    fi
+    rm -f "$migration_work/source-object" "$migration_work/destination-object"
+    count=$((count + 1))
+    echo "Verified artifact $count/$total"
+  done <"$migration_work/objects.jsonl"
+  migration_inventory source "$source_bucket" "$migration_work/source-after.json"
+  if [[ $(sha256sum <"$migration_dir/source-manifest.json") != $(sha256sum <"$migration_work/source-after.json") ]]; then
+    migration_error "MinIO inventory changed during migration. Keep all API writers stopped."; return 1
+  fi
+  migration_inventory destination "$bucket_name" "$migration_work/destination-after.json"
+  jq -e --slurpfile destination "$migration_work/destination-after.json" '
+    ($destination[0] | map({key: .Key, value: .Size}) | from_entries) as $sizes |
+    all(.[]; . as $object | $sizes[$object.Key] == $object.Size)
+  ' "$migration_dir/source-manifest.json" >/dev/null
+  migration_count=$count
+}
+
+migration_cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ -n "${migration_server_pid:-}" ]]; then stop_migration_server || true; fi
+  if ((status != 0)); then
+    echo "Migration failed (exit $status). Original MinIO data retained. Keep Builder stopped; fix the error and retry installation. Logs: $migration_dir" >&2
+    printf 'Migration failed with exit status %s at %s\n' "$status" "$(date -u +%FT%TZ)" >"$migration_dir/failed"
+  fi
+  if [[ -n "${migration_work:-}" ]]; then rm -rf "$migration_work"; fi
+  rm -f "$migration_dir/server.pid"
+  rmdir "$migration_dir/lock" 2>/dev/null || true
+  exit "$status"
+}
+
+stop_migration_server() {
+  local watchdog status=0
+  kill "$migration_server_pid" 2>/dev/null || true
+  # Bound shutdown even when the storage process is stuck. A forced shutdown
+  # fails the migration and leaves the completion marker unwritten.
+  (sleep 30; kill -KILL "$migration_server_pid" 2>/dev/null) &
+  watchdog=$!
+  wait "$migration_server_pid" || status=$?
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
+  migration_server_pid=""
+  return "$status"
+}
+
+migrate_artifacts() {
+  local config_dir=$1 source_endpoint source_bucket source_key_id source_secret_key source_authority source_port
+  # These must survive the function returning: the EXIT trap owns cleanup.
+  migration_server_pid="" migration_work="" migration_count=0
+  if [[ -f "$migration_dir/complete.json" ]]; then check_migration; return; fi
+  if [[ $(jq -r '.migration.enabled' "$service_config") != true ]]; then
+    check_migration
+    return
+  fi
+  jq -e '.migration | [.source_endpoint, .source_bucket, .source_key_id, .source_secret_key] |
+    all(.[]; type == "string" and length > 0)' "$service_config" >/dev/null || {
+    migration_error "Configure all MinIO source settings before migration"; return 1;
+  }
+  source_endpoint=$(jq -r '.migration.source_endpoint' "$service_config")
+  source_bucket=$(jq -r '.migration.source_bucket' "$service_config")
+  source_key_id=$(jq -r '.migration.source_key_id' "$service_config")
+  source_secret_key=$(jq -r '.migration.source_secret_key' "$service_config")
+  unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ENDPOINT_URL AWS_ENDPOINT_URL_S3
+  if [[ "$source_endpoint" != http://* && "$source_endpoint" != https://* ]] || [[ "$source_endpoint" == *@* ]]; then
+    migration_error "Configure an HTTP(S) MinIO endpoint without embedded credentials"; return 1
+  fi
+  source_authority=${source_endpoint#*://}
+  source_authority=${source_authority%%/*}
+  source_port=80
+  if [[ "$source_endpoint" == https://* ]]; then source_port=443; fi
+  if [[ "$source_authority" =~ :([0-9]+)$ ]]; then source_port=${BASH_REMATCH[1]}; fi
+  if [[ "$source_port" == "$bind_port" ]]; then
+    migration_error "MinIO and SeaweedFS must use separate listeners during migration"; return 1
+  fi
+  if [[ -f "$migration_pid_file" ]] && kill -0 "$(cat "$migration_pid_file")" 2>/dev/null; then
+    migration_error "Stop builder-seaweedfs before migrating"; return 1
+  fi
+  mkdir -p "$migration_dir"
+  chmod 0700 "$migration_dir"
+  if ! mkdir "$migration_dir/lock"; then
+    migration_error "Another migration holds $migration_dir/lock. See the recovery documentation."; return 1
+  fi
+  trap migration_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  migration_work=$(mktemp -d "$migration_dir/copy.XXXXXXXX")
+  migration_identity >"$migration_dir/in-progress.json"
+  source_s3api head-bucket --bucket "$source_bucket" >/dev/null
+  mkdir -p "$migration_data"/{master,volumes,filer}
+  chmod 0700 "$migration_data"/{master,volumes,filer}
+  (unset debug DEBUG; exec bash "$config_dir/server.sh") >"$migration_dir/seaweedfs.log" 2>&1 &
+  migration_server_pid=$!
+  printf '%s\n' "$migration_server_pid" >"$migration_dir/server.pid"
+  # A failed bind or storage error must not lead to copying into another process.
+  sleep 1
+  if ! kill -0 "$migration_server_pid" 2>/dev/null; then
+    migration_error "Temporary SeaweedFS exited; see $migration_dir/seaweedfs.log"; return 1
+  fi
+  ensure_bucket
+  kill -0 "$migration_server_pid"
+  copy_migration_objects
+  stop_migration_server
+  jq -n --argjson identity "$(migration_identity)" --argjson objects "$migration_count" \
+    --arg completed_at "$(date -u +%FT%TZ)" \
+    '{identity: $identity, objects: $objects, completed_at: $completed_at}' >"$migration_dir/complete.json.tmp"
+  sync
+  mv "$migration_dir/complete.json.tmp" "$migration_dir/complete.json"
+  sync
+  rm -f "$migration_dir/in-progress.json" "$migration_dir/failed"
+  echo "Migration complete: $migration_count artifacts verified. Original MinIO data retained."
+  # EXIT cleanup removes temporary downloads and the lock even after success.
+}
+
+migrate_artifacts "{{pkg.svc_config_install_path}}"

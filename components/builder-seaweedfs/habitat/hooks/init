@@ -5,6 +5,18 @@ exec 2>&1
 # shellcheck disable=SC1091
 source "{{pkg.svc_config_path}}/hook-helper.sh"
 load_config
+# A bypassed or failed install hook must not expose an empty artifact store.
+migration_state="{{pkg.svc_var_path}}/migration"
+if [[ $(jq -r '.migration.enabled' "$service_config") == true ]] ||
+   [[ -d $(jq -r '.migration.legacy_data_path' "$service_config") ]] ||
+   [[ -d "$migration_state" ]]; then
+  identity=$(jq -c '{source_endpoint: .migration.source_endpoint,
+    source_bucket: .migration.source_bucket, destination_bucket: .bucket_name}' "$service_config")
+  jq -e --argjson identity "$identity" '.identity == $identity' "$migration_state/complete.json" >/dev/null || {
+    echo "ERROR: MinIO migration is incomplete; keep Builder stopped and rerun installation." >&2
+    exit 1
+  }
+fi
 chmod 0600 "{{pkg.svc_config_path}}/service.json" "{{pkg.svc_config_path}}/s3.json"
 mkdir -p "{{pkg.svc_data_path}}"/{master,volumes,filer}
 chmod 0700 "{{pkg.svc_data_path}}"/{master,volumes,filer}
