@@ -89,13 +89,11 @@ FAKE_AWS
 chmod +x "$work/bin/aws"
 export PATH="$work/bin:$PATH"
 
-for file in hook-helper.sh; do
-  sed -e "s|{{pkg.svc_var_path}}|$work/var|g" \
-    -e "s|{{pkg.svc_config_path}}|$work/config|g" \
-    -e "s|{{pkg.svc_data_path}}|$work/data|g" \
-    -e "s|{{pkg.svc_pid_file}}|$work/PID|g" \
-    "$component/habitat/config/$file" >"$work/config/$file"
-done
+sed -e "s|{{pkg.svc_var_path}}|$work/var|g" \
+  -e "s|{{pkg.svc_config_path}}|$work/config|g" \
+  -e "s|{{pkg.svc_data_path}}|$work/data|g" \
+  -e "s|{{pkg.svc_pid_file}}|$work/PID|g" \
+  "$component/habitat/config/hook-helper.sh" >"$work/config/hook-helper.sh"
 sed -e "s|{{pkg.svc_config_install_path}}|$work/config|g" \
   -e "s|{{pkg.svc_var_path}}|$work/var|g" \
   -e "s|{{pkg.svc_data_path}}|$work/data|g" \
@@ -113,7 +111,7 @@ SERVER
 printf '{}\n' >"$work/config/s3.json"
 
 reset_case() {
-  rm -rf "$work/var"
+  rm -rf "${work:?}/var"
   rm -f "$FAKE_S3/requests" "$FAKE_S3/source-lists" "$FAKE_S3/destination-lists"
   printf '%s\n' "$1" >"$FAKE_S3/mode"
   jq -n '[
