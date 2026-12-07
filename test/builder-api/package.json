@@ -10,7 +10,8 @@
   "author": "The Habitat Humans",
   "license": "Apache-2.0",
   "overrides": {
-    "serialize-javascript": "7.0.5"
+    "serialize-javascript": "7.1.3",
+    "glob": "14.0.6"
   },
   "dependencies": {
     "chai": "^3.5.0",
