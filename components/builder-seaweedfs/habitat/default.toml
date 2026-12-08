@@ -22,12 +22,9 @@ s3_grpc_port = 19000
 volume_max = 8
 volume_size_limit_mb = 30000
 
-# The on-prem installer enables migration when it detects an existing MinIO depot.
-# All Builder API writers must be stopped before installing this package.
 [migration]
-enabled = false
-source_endpoint = "http://127.0.0.1:9000"
-source_bucket = "habitat-builder-artifact-store.default"
-source_key_id = ""
-source_secret_key = ""
 legacy_data_path = "/hab/svc/builder-minio/data"
+# Empty means the same bucket name as the SeaweedFS artifact bucket.
+source_bucket = ""
+# Temporary MinIO listens only on loopback; original credentials are not needed.
+source_port = 19001

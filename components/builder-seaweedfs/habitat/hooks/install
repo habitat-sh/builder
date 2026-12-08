@@ -3,42 +3,25 @@ set -euo pipefail
 exec 2>&1
 umask 0077
 
-# Habitat renders config_install before running this hook.
-source "{{pkg.svc_config_install_path}}/hook-helper.sh"
-export service_config="{{pkg.svc_config_install_path}}/service.json"
-chmod 0700 "{{pkg.svc_config_install_path}}"
-chmod 0600 "$service_config" "{{pkg.svc_config_install_path}}/s3.json"
+# Used by both the install and init hooks; init also covers packages whose
+# successful install hook Habitat would otherwise skip.
+export migration_config_dir=${1:-"{{pkg.svc_config_install_path}}"}
+source "$migration_config_dir/hook-helper.sh"
+export service_config="$migration_config_dir/service.json"
+chmod 0700 "$migration_config_dir"
+chmod 0600 "$service_config" "$migration_config_dir/s3.json"
 load_config
 
 migration_dir="{{pkg.svc_var_path}}/migration"
 migration_data="{{pkg.svc_data_path}}"
 migration_pid_file="{{pkg.svc_pid_file}}"
 
-migration_error() {
-  echo "ERROR: $*" >&2
-  return 1
-}
+migration_error() { echo "ERROR: $*" >&2; return 1; }
 
 migration_identity() {
-  jq -Sc '{source_endpoint: .migration.source_endpoint,
-           source_bucket: .migration.source_bucket, destination_bucket: .bucket_name}' "$service_config"
-}
-
-# Fresh installs and verified migrations may proceed; incomplete state fails closed.
-check_migration() {
-  if [[ -f "$migration_dir/complete.json" ]]; then
-    if [[ $(jq -Sc '.identity' "$migration_dir/complete.json") != "$(migration_identity)" ]]; then
-      migration_error "Migration marker belongs to a different source or bucket. Restore the original configuration."
-      return 1
-    fi
-    return 0
-  fi
-  if [[ $(jq -r '.migration.enabled' "$service_config") == true ]] ||
-     [[ -d $(jq -r '.migration.legacy_data_path' "$service_config") ]] ||
-     [[ -f "$migration_dir/in-progress.json" || -f "$migration_dir/failed" ]]; then
-    migration_error "MinIO migration is incomplete. Keep Builder stopped and rerun hab pkg install; see $migration_dir."
-    return 1
-  fi
+  jq -n --arg source "$source_bucket" --arg destination "$bucket_name" \
+    --arg path "$legacy_data_path" \
+    '{source_bucket: $source, destination_bucket: $destination, legacy_data_path: $path}'
 }
 
 source_s3api() (
@@ -49,11 +32,11 @@ source_s3api() (
     head-bucket|list-objects-v2|get-object) ;;
     *) migration_error "Refusing a write to the MinIO source"; return 1 ;;
   esac
-  aws --endpoint-url "$source_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@"
+  aws --endpoint-url "$source_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@" 9>&-
 )
 
 destination_s3api() {
-  aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@"
+  aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@" 9>&-
 }
 
 # Save JSON records rather than shell words: artifact keys may contain spaces.
@@ -110,7 +93,7 @@ copy_migration_objects() {
     upload+=(--metadata "$(jq -c '.Metadata // {}' "$migration_work/metadata.json")")
     # High-level cp automatically uses multipart uploads for large artifacts.
     aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 \
-      s3 cp "${upload[@]}"
+      s3 cp "${upload[@]}" 9>&-
     destination_s3api get-object --bucket "$bucket_name" --key "$key" \
       "$migration_work/destination-object" >"$migration_work/destination-metadata.json"
     source_hash=$(sha256sum <"$migration_work/source-object")
@@ -138,91 +121,155 @@ copy_migration_objects() {
   migration_count=$count
 }
 
-migration_cleanup() {
-  local status=$?
-  trap - EXIT INT TERM
-  if [[ -n "${migration_server_pid:-}" ]]; then stop_migration_server || true; fi
-  if ((status != 0)); then
-    echo "Migration failed (exit $status). Original MinIO data retained. Keep Builder stopped; fix the error and retry installation. Logs: $migration_dir" >&2
-    printf 'Migration failed with exit status %s at %s\n' "$status" "$(date -u +%FT%TZ)" >"$migration_dir/failed"
-  fi
-  if [[ -n "${migration_work:-}" ]]; then rm -rf "$migration_work"; fi
-  rm -f "$migration_dir/server.pid"
-  rmdir "$migration_dir/lock" 2>/dev/null || true
-  exit "$status"
-}
-
-stop_migration_server() {
-  local watchdog status=0
-  kill "$migration_server_pid" 2>/dev/null || true
-  # Bound shutdown even when the storage process is stuck. A forced shutdown
-  # fails the migration and leaves the completion marker unwritten.
-  (sleep 30; kill -KILL "$migration_server_pid" 2>/dev/null) &
+stop_migration_process() {
+  local pid=$1 watchdog status=0
+  kill "$pid" 2>/dev/null || true
+  (sleep 30; kill -KILL "$pid" 2>/dev/null) 9>&- &
   watchdog=$!
-  wait "$migration_server_pid" || status=$?
+  wait "$pid" || status=$?
   kill "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
-  migration_server_pid=""
   return "$status"
 }
 
+migration_cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ -n "$migration_source_pid" ]]; then stop_migration_process "$migration_source_pid" || true; fi
+  if [[ -n "$migration_server_pid" ]]; then stop_migration_process "$migration_server_pid" || true; fi
+  if ((status != 0)); then
+    echo "Migration failed (exit $status). Original MinIO data retained. Keep Builder stopped; fix the error and restart SeaweedFS to resume. Logs: $migration_dir" >&2
+    if [[ "$migration_started" == true ]]; then
+      printf 'Migration failed with exit status %s at %s\n' "$status" "$(date -u +%FT%TZ)" >"$migration_dir/failed"
+    fi
+  fi
+  if [[ -n "$migration_work" ]]; then rm -rf "${migration_work:?}"; fi
+  rm -f "$migration_dir/server.pid" "$migration_dir/source.pid"
+  exit "$status"
+}
+
+start_migration_source() {
+  local attempt
+  # Temporary credentials and config isolate this reader from the old service.
+  source_key_id=builder-migration
+  source_secret_key=$(head -c 24 /dev/urandom | base64)
+  (
+    export MINIO_ROOT_USER="$source_key_id" MINIO_ROOT_PASSWORD="$source_secret_key"
+    export MINIO_ACCESS_KEY="$source_key_id" MINIO_SECRET_KEY="$source_secret_key"
+    export MINIO_BROWSER=off
+    exec minio --quiet --config-dir "$migration_work/minio-config" server \
+      --address "127.0.0.1:$source_port" "$legacy_data_path"
+  ) 9>&- >"$migration_dir/minio.log" 2>&1 &
+  migration_source_pid=$!
+  printf '%s\n' "$migration_source_pid" >"$migration_dir/source.pid"
+  for ((attempt=0; attempt<readiness_attempts; attempt++)); do
+    if ! kill -0 "$migration_source_pid" 2>/dev/null; then
+      migration_error "Temporary MinIO exited; see $migration_dir/minio.log"; return 1
+    fi
+    if source_s3api head-bucket --bucket "$source_bucket" >/dev/null 2>&1; then return; fi
+    sleep "$readiness_delay"
+  done
+  migration_error "Temporary MinIO bucket is not ready; see $migration_dir/minio.log"
+}
+
 migrate_artifacts() {
-  local config_dir=$1 source_endpoint source_bucket source_key_id source_secret_key source_authority source_port
-  # These must survive the function returning: the EXIT trap owns cleanup.
-  migration_server_pid="" migration_work="" migration_count=0
-  if [[ -f "$migration_dir/complete.json" ]]; then check_migration; return; fi
-  if [[ $(jq -r '.migration.enabled' "$service_config") != true ]]; then
-    check_migration
+  local legacy_data_path source_bucket source_endpoint source_port source_key_id source_secret_key
+  local disk_object previous_pid process_file pending=false readiness_attempts readiness_delay
+  migration_server_pid="" migration_source_pid="" migration_work="" migration_count=0 migration_started=false
+  legacy_data_path=$(jq -er '.migration.legacy_data_path | strings | select(length > 0)' "$service_config")
+  source_bucket=$(jq -r '.migration.source_bucket // ""' "$service_config")
+  if [[ -z "$source_bucket" ]]; then source_bucket=$bucket_name; fi
+  if [[ "$source_bucket" == */* || "$source_bucket" == "." || "$source_bucket" == ".." ]]; then
+    migration_error "Invalid legacy MinIO bucket name"; return 1
+  fi
+  disk_object=""
+  if [[ -d "$legacy_data_path/$source_bucket" ]]; then
+    disk_object=$(find "$legacy_data_path/$source_bucket" -type f -print -quit)
+  fi
+  if [[ -z "$disk_object" ]]; then
+    if [[ -f "$migration_dir/in-progress.json" || -f "$migration_dir/failed" ]]; then
+      migration_error "Migration is incomplete but the original MinIO bucket has no data; restore its data before restarting."
+      return 1
+    fi
+    echo "No legacy MinIO artifact data to migrate."
     return
   fi
-  jq -e '.migration | [.source_endpoint, .source_bucket, .source_key_id, .source_secret_key] |
-    all(.[]; type == "string" and length > 0)' "$service_config" >/dev/null || {
-    migration_error "Configure all MinIO source settings before migration"; return 1;
-  }
-  source_endpoint=$(jq -r '.migration.source_endpoint' "$service_config")
-  source_bucket=$(jq -r '.migration.source_bucket' "$service_config")
-  source_key_id=$(jq -r '.migration.source_key_id' "$service_config")
-  source_secret_key=$(jq -r '.migration.source_secret_key' "$service_config")
-  unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ENDPOINT_URL AWS_ENDPOINT_URL_S3
-  if [[ "$source_endpoint" != http://* && "$source_endpoint" != https://* ]] || [[ "$source_endpoint" == *@* ]]; then
-    migration_error "Configure an HTTP(S) MinIO endpoint without embedded credentials"; return 1
-  fi
-  source_authority=${source_endpoint#*://}
-  source_authority=${source_authority%%/*}
-  source_port=80
-  if [[ "$source_endpoint" == https://* ]]; then source_port=443; fi
-  if [[ "$source_authority" =~ :([0-9]+)$ ]]; then source_port=${BASH_REMATCH[1]}; fi
-  if [[ "$source_port" == "$bind_port" ]]; then
-    migration_error "MinIO and SeaweedFS must use separate listeners during migration"; return 1
-  fi
-  if [[ -f "$migration_pid_file" ]] && kill -0 "$(cat "$migration_pid_file")" 2>/dev/null; then
-    migration_error "Stop builder-seaweedfs before migrating"; return 1
-  fi
+
   mkdir -p "$migration_dir"
   chmod 0700 "$migration_dir"
-  if ! mkdir "$migration_dir/lock"; then
-    migration_error "Another migration holds $migration_dir/lock. See the recovery documentation."; return 1
+  exec 9>"$migration_dir/migration.lock"
+  echo "Waiting for any active artifact migration to finish."
+  flock 9
+  # Ordinary failures/TERM clean up their own children. After a forced kill,
+  # refuse to open storage still used by a recorded temporary process.
+  for process_file in "$migration_dir/source.pid" "$migration_dir/server.pid"; do
+    if [[ -f "$process_file" ]]; then
+      read -r previous_pid _ <"$process_file" || previous_pid=""
+      if [[ "$previous_pid" =~ ^[0-9]+$ ]] && kill -0 "$previous_pid" 2>/dev/null; then
+        migration_error "A previous temporary process may still be running; inspect $process_file and stop it before retrying."
+        return 1
+      fi
+    fi
+  done
+  if [[ -f "$migration_pid_file" ]]; then
+    previous_pid=$(cat "$migration_pid_file")
+    if kill -0 "$previous_pid" 2>/dev/null; then
+      migration_error "Stop builder-seaweedfs before installing a new package"; return 1
+    fi
+  fi
+  if [[ -f "${legacy_data_path%/*}/PID" ]] &&
+     kill -0 "$(cat "${legacy_data_path%/*}/PID")" 2>/dev/null; then
+    migration_error "Stop builder-minio before migration"; return 1
+  fi
+  if [[ -f "$migration_dir/in-progress.json" || -f "$migration_dir/failed" ]]; then
+    pending=true
+    # Never resume a partial copy into a different bucket after a config change.
+    if ! jq -e --argjson current "$(migration_identity)" '
+      .source_bucket == $current.source_bucket and
+      .destination_bucket == $current.destination_bucket and
+      ((.legacy_data_path // $current.legacy_data_path) == $current.legacy_data_path)
+    ' "$migration_dir/in-progress.json" >/dev/null; then
+      migration_error "Interrupted migration belongs to a different source or destination; restore its configuration before resuming."
+      return 1
+    fi
+  fi
+  readiness_attempts=$(jq -r '.readiness_attempts' "$service_config")
+  readiness_delay=$(jq -r '.readiness_delay_seconds' "$service_config")
+  source_port=$(jq -er '.migration.source_port | numbers | select(. > 0 and . < 65536 and . == floor)' "$service_config")
+  source_endpoint="http://127.0.0.1:$source_port"
+  if [[ "$source_port" == "$bind_port" ]]; then
+    migration_error "Temporary MinIO and SeaweedFS must use separate ports"; return 1
   fi
   trap migration_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   migration_work=$(mktemp -d "$migration_dir/copy.XXXXXXXX")
-  migration_identity >"$migration_dir/in-progress.json"
-  source_s3api head-bucket --bucket "$source_bucket" >/dev/null
   mkdir -p "$migration_data"/{master,volumes,filer}
   chmod 0700 "$migration_data"/{master,volumes,filer}
-  (unset debug DEBUG; exec bash "$config_dir/server.sh") >"$migration_dir/seaweedfs.log" 2>&1 &
+  (unset debug DEBUG; exec bash "{{pkg.svc_config_install_path}}/server.sh") \
+    9>&- >"$migration_dir/seaweedfs.log" 2>&1 &
   migration_server_pid=$!
   printf '%s\n' "$migration_server_pid" >"$migration_dir/server.pid"
-  # A failed bind or storage error must not lead to copying into another process.
   sleep 1
   if ! kill -0 "$migration_server_pid" 2>/dev/null; then
     migration_error "Temporary SeaweedFS exited; see $migration_dir/seaweedfs.log"; return 1
   fi
   ensure_bucket
-  kill -0 "$migration_server_pid"
+  migration_inventory destination "$bucket_name" "$migration_work/destination-before.json"
+  if [[ "$pending" == false ]] && [[ $(jq length "$migration_work/destination-before.json") != 0 ]]; then
+    echo "SeaweedFS artifact bucket already contains data; preserving it without replaying MinIO."
+    return
+  fi
+
+  migration_started=true
+  migration_identity >"$migration_dir/in-progress.json"
+  rm -f "$migration_dir/failed"
+  start_migration_source
   copy_migration_objects
-  stop_migration_server
+  stop_migration_process "$migration_source_pid"
+  migration_source_pid=""
+  stop_migration_process "$migration_server_pid"
+  migration_server_pid=""
   jq -n --argjson identity "$(migration_identity)" --argjson objects "$migration_count" \
     --arg completed_at "$(date -u +%FT%TZ)" \
     '{identity: $identity, objects: $objects, completed_at: $completed_at}' >"$migration_dir/complete.json.tmp"
@@ -231,7 +278,6 @@ migrate_artifacts() {
   sync
   rm -f "$migration_dir/in-progress.json" "$migration_dir/failed"
   echo "Migration complete: $migration_count artifacts verified. Original MinIO data retained."
-  # EXIT cleanup removes temporary downloads and the lock even after success.
 }
 
-migrate_artifacts "{{pkg.svc_config_install_path}}"
+migrate_artifacts
