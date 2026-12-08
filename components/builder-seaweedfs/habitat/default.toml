@@ -21,10 +21,3 @@ s3_grpc_port = 19000
 [storage]
 volume_max = 8
 volume_size_limit_mb = 30000
-
-[migration]
-legacy_data_path = "/hab/svc/builder-minio/data"
-# Empty means the same bucket name as the SeaweedFS artifact bucket.
-source_bucket = ""
-# Temporary MinIO listens only on loopback; original credentials are not needed.
-source_port = 19001

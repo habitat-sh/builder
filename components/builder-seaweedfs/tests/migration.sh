@@ -3,9 +3,16 @@
 set -euo pipefail
 component=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  local status=$?
+  if ((status != 0)); then cat "$work/output" 2>/dev/null || true; fi
+  rm -rf "$work"
+  exit "$status"
+}
+trap cleanup EXIT
 export FAKE_S3="$work/s3"
-mkdir -p "$work/bin" "$FAKE_S3" "$work/config" "$work/data"
+mkdir -p "$work/bin" "$FAKE_S3" "$work/config" "$work/data" "$work/minio-package/bin"
+export FAKE_MINIO_PACKAGE="$work/minio-package"
 cat >"$work/bin/aws" <<'FAKE_AWS'
 #!/bin/bash
 # Filesystem-backed S3 boundary for deterministic install-hook failure tests.
@@ -93,7 +100,7 @@ case "$operation" in
 esac
 FAKE_AWS
 chmod +x "$work/bin/aws"
-cat >"$work/bin/minio" <<'MINIO'
+cat >"$work/minio-package/bin/minio" <<'MINIO'
 #!/bin/bash
 set -euo pipefail
 trap 'rm -f "$FAKE_S3/minio.running"; exit 0' TERM
@@ -102,7 +109,17 @@ touch "$FAKE_S3/minio.running"
 echo started >>"$FAKE_S3/minio-starts"
 while true; do sleep 0.05; done
 MINIO
-chmod +x "$work/bin/minio"
+chmod +x "$work/minio-package/bin/minio"
+cat >"$work/bin/hab" <<'HAB'
+#!/bin/bash
+set -euo pipefail
+[[ "$*" == "pkg path core/minio" ]] || exit 99
+echo lookup >>"$FAKE_S3/hab.requests"
+mode=$(cat "$FAKE_S3/mode")
+[[ "$mode" != missing-minio ]] || exit 1
+if [[ "$mode" == missing-binary ]]; then printf '%s\n' "$FAKE_MINIO_PACKAGE/missing"; else printf '%s\n' "$FAKE_MINIO_PACKAGE"; fi
+HAB
+chmod +x "$work/bin/hab"
 export PATH="$work/bin:$PATH"
 
 sed -e "s|{{pkg.svc_var_path}}|$work/var|g" \
@@ -114,8 +131,9 @@ sed -e "s|{{pkg.svc_config_install_path}}|$work/config|g" \
   -e "s|{{pkg.svc_var_path}}|$work/var|g" \
   -e "s|{{pkg.svc_data_path}}|$work/data|g" \
   -e "s|{{pkg.svc_pid_file}}|$work/PID|g" \
+  -e "s|/hab/svc/builder-minio|$work/legacy|g" \
+  -e "s|/hab/user/builder-minio/config/user.toml|$work/minio-user.toml|g" \
   "$component/habitat/hooks/install" >"$work/install"
-cp "$work/install" "$work/config/migrate.sh"
 sed -e "s|{{pkg.svc_config_path}}|$work/config|g" \
   -e "s|{{pkg.svc_config_install_path}}|$work/config|g" \
   -e "s|{{pkg.svc_var_path}}|$work/var|g" \
@@ -131,9 +149,10 @@ printf '{}\n' >"$work/config/s3.json"
 reset_case() {
   rm -rf "${work:?}/var"
   rm -f "$FAKE_S3/requests" "$FAKE_S3/source-lists" "$FAKE_S3/destination-lists" \
-    "$FAKE_S3/paused" "$FAKE_S3/release" "$FAKE_S3/minio-starts"
-  mkdir -p "$work/legacy/artifacts"
-  printf 'original MinIO disk data\n' >"$work/legacy/artifacts/object"
+    "$FAKE_S3/paused" "$FAKE_S3/release" "$FAKE_S3/minio-starts" "$FAKE_S3/hab.requests"
+  mkdir -p "$work/legacy/data/artifacts"
+  printf '%s\n' 'bucket_name = "artifacts"' >"$work/minio-user.toml"
+  printf 'original MinIO disk data\n' >"$work/legacy/data/artifacts/object"
   printf '%s\n' "$1" >"$FAKE_S3/mode"
   jq -n '[
     {Key: "pkgs/origin/pkg/one.hart", Body: "artifact one\u0000binary", Metadata: {checksum: "abc"}},
@@ -141,12 +160,11 @@ reset_case() {
     {Key: "pkgs/trailing-newline\n", Body: "", Metadata: {empty: "true"}}
   ] | map(. + {ETag: "multipart-etag-2", LastModified: "2026-01-01"})' >"$FAKE_S3/source.json"
   printf '[]\n' >"$FAKE_S3/destination.json"
-  jq -n --arg legacy "$work/legacy" '{
+  jq -n '{
     key_id: "seaweed-key", secret_key: "seaweed-secret", bucket_name: "artifacts",
     bind_address: "127.0.0.1", bind_port: 9001, readiness_attempts: 2, readiness_delay_seconds: 1,
     internal: {master_port: 19333, volume_port: 18080, filer_port: 18888, s3_grpc_port: 19001},
-    storage: {volume_max: 8, volume_size_limit_mb: 30000},
-    migration: {source_bucket: "", source_port: 19001, legacy_data_path: $legacy}
+    storage: {volume_max: 8, volume_size_limit_mb: 30000}
   }' >"$work/config/service.json"
 }
 
@@ -162,6 +180,8 @@ expect_failure() {
 
 echo '--- Successful migration: pagination, distinct credentials, binary data, unusual keys, metadata, empty objects'
 reset_case success
+bash "$work/init" >"$work/output" 2>&1
+[[ ! -f "$work/var/migration/complete.json" && ! -f "$FAKE_S3/requests" ]]
 before=$(sha256sum <"$FAKE_S3/source.json")
 bash "$work/install" >"$work/output" 2>&1
 bash "$work/init" >>"$work/output" 2>&1
@@ -173,24 +193,28 @@ jq -e '.objects == 3' "$work/var/migration/complete.json" >/dev/null
 
 echo '--- Repeat upgrades skip migration and do not overwrite newer SeaweedFS data'
 before=$(sha256sum <"$FAKE_S3/destination.json")
+printf 'missing-minio\n' >"$FAKE_S3/mode"
+rm -f "$work/minio-user.toml"
+jq '.key_id = "" | .secret_key = ""' "$work/config/service.json" >"$work/next.json"
+mv "$work/next.json" "$work/config/service.json"
 bash "$work/install" >"$work/output" 2>&1
 [[ "$before" == "$(sha256sum <"$FAKE_S3/destination.json")" ]]
 [[ $(wc -l <"$FAKE_S3/minio-starts") == 1 ]]
 
-echo '--- Empty destination triggers migration even with a previous completion marker'
+echo '--- A valid completion marker skips migration without inspecting the destination'
 printf '[]\n' >"$FAKE_S3/destination.json"
-bash "$work/init" >"$work/output" 2>&1
-[[ $(jq length "$FAKE_S3/destination.json") == 3 ]]
-[[ $(wc -l <"$FAKE_S3/minio-starts") == 2 ]]
+bash "$work/install" >"$work/output" 2>&1
+[[ $(jq length "$FAKE_S3/destination.json") == 0 ]]
+[[ $(wc -l <"$FAKE_S3/minio-starts") == 1 ]]
 
-for mode in source-unavailable upload-failure corrupt-copy; do
+for mode in source-unavailable upload-failure corrupt-copy missing-minio missing-binary; do
   echo "--- Failure and retry: $mode"
   reset_case "$mode"
   before=$(sha256sum <"$FAKE_S3/source.json")
   expect_failure
   [[ "$before" == "$(sha256sum <"$FAKE_S3/source.json")" ]]
   printf 'success\n' >"$FAKE_S3/mode"
-  bash "$work/init" >"$work/output" 2>&1
+  bash "$work/install" >"$work/output" 2>&1
   [[ -f "$work/var/migration/complete.json" && ! -f "$work/var/migration/failed" ]]
 done
 
@@ -199,10 +223,45 @@ reset_case changed-source
 expect_failure
 grep -q 'inventory changed' "$work/output"
 
-echo '--- No enabled setting or original source credentials are required'
+echo '--- Bucket discovery uses legacy user.toml, including quoted names and comments'
 reset_case success
-bash "$work/init" >"$work/output" 2>&1
-[[ -f "$work/var/migration/complete.json" ]]
+mv "$work/legacy/data/artifacts" "$work/legacy/data/legacy-artifacts"
+printf "%s\n" "bucket_name = 'legacy-artifacts' # original source bucket" >"$work/minio-user.toml"
+bash "$work/install" >"$work/output" 2>&1
+jq -e '.identity.source_bucket == "legacy-artifacts"' "$work/var/migration/complete.json" >/dev/null
+
+echo '--- An empty bucket directory is sufficient to check for migration'
+reset_case success
+rm "$work/legacy/data/artifacts/object"
+printf '[]\n' >"$FAKE_S3/source.json"
+bash "$work/install" >"$work/output" 2>&1
+jq -e '.objects == 0' "$work/var/migration/complete.json" >/dev/null
+
+echo '--- Invalid completion evidence does not skip an empty destination'
+reset_case success
+mkdir -p "$work/var/migration"
+printf '{}\n' >"$work/var/migration/complete.json"
+bash "$work/install" >"$work/output" 2>&1
+jq -e '.objects == 3' "$work/var/migration/complete.json" >/dev/null
+
+echo '--- A missing source bucket requires no MinIO package'
+reset_case missing-minio
+rm -rf "${work:?}/legacy/data/artifacts"
+bash "$work/install" >"$work/output" 2>&1
+[[ ! -f "$FAKE_S3/requests" && ! -f "$FAKE_S3/hab.requests" ]]
+
+echo '--- A populated destination requires no MinIO package'
+reset_case missing-minio
+cp "$FAKE_S3/source.json" "$FAKE_S3/destination.json"
+bash "$work/install" >"$work/output" 2>&1
+[[ ! -f "$FAKE_S3/hab.requests" && ! -f "$FAKE_S3/minio-starts" ]]
+
+echo '--- Missing legacy TOML fails instead of guessing the source bucket'
+reset_case success
+rm "$work/minio-user.toml"
+if bash "$work/install" >"$work/output" 2>&1; then echo 'Expected missing legacy config failure'; exit 1; fi
+grep -q 'Cannot read the legacy MinIO user.toml' "$work/output"
+[[ ! -f "$FAKE_S3/requests" ]]
 
 wait_until_paused() {
   local attempt
@@ -213,22 +272,7 @@ wait_until_paused() {
   cat "$work/output"; echo 'Migration did not reach the copy phase' >&2; exit 1
 }
 
-echo '--- A concurrent init waits for the active install migration'
-reset_case pause-copy
-bash "$work/install" >"$work/output" 2>&1 &
-first=$!
-wait_until_paused
-bash "$work/init" >"$work/waiter-output" 2>&1 &
-second=$!
-sleep 0.2
-kill -0 "$second"
-[[ $(wc -l <"$FAKE_S3/minio-starts") == 1 ]]
-touch "$FAKE_S3/release"
-wait "$first"
-wait "$second"
-[[ $(wc -l <"$FAKE_S3/minio-starts") == 1 ]]
-
-echo '--- TERM cleans temporary processes; init resumes the interrupted copy'
+echo '--- TERM cleans temporary processes; retrying the failed install resumes copying'
 reset_case pause-copy
 bash "$work/install" >"$work/output" 2>&1 &
 first=$!
@@ -238,20 +282,14 @@ touch "$FAKE_S3/release"
 wait "$first" 2>/dev/null && { echo 'Expected interrupted migration to fail'; exit 1; }
 [[ ! -f "$FAKE_S3/minio.running" ]]
 printf 'success\n' >"$FAKE_S3/mode"
-bash "$work/init" >"$work/output" 2>&1
+bash "$work/install" >"$work/output" 2>&1
 [[ -f "$work/var/migration/complete.json" && ! -f "$FAKE_S3/minio.running" ]]
-
-echo '--- A recorded leftover process prevents concurrent access to storage'
-reset_case success
-mkdir -p "$work/var/migration"
-printf '%s\n' "$$" >"$work/var/migration/server.pid"
-if bash "$work/install" >"$work/output" 2>&1; then echo 'Expected leftover-process guard'; exit 1; fi
-grep -q 'previous temporary process may still be running' "$work/output"
-[[ ! -f "$FAKE_S3/requests" ]]
 
 echo '--- Clean installs need no MinIO service'
 reset_case success
 rm -rf "${work:?}/legacy"
+jq '.key_id = "" | .secret_key = ""' "$work/config/service.json" >"$work/next.json"
+mv "$work/next.json" "$work/config/service.json"
 bash "$work/install" >"$work/output" 2>&1
 [[ ! -f "$FAKE_S3/requests" ]]
 echo 'Migration hook tests passed.'

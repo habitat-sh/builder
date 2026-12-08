@@ -3,14 +3,12 @@ set -euo pipefail
 exec 2>&1
 umask 0077
 
-# Used by both the install and init hooks; init also covers packages whose
-# successful install hook Habitat would otherwise skip.
-export migration_config_dir=${1:-"{{pkg.svc_config_install_path}}"}
+# Habitat renders install-time configuration before running this hook.
+migration_config_dir="{{pkg.svc_config_install_path}}"
 source "$migration_config_dir/hook-helper.sh"
 export service_config="$migration_config_dir/service.json"
 chmod 0700 "$migration_config_dir"
 chmod 0600 "$service_config" "$migration_config_dir/s3.json"
-load_config
 
 migration_dir="{{pkg.svc_var_path}}/migration"
 migration_data="{{pkg.svc_data_path}}"
@@ -32,11 +30,11 @@ source_s3api() (
     head-bucket|list-objects-v2|get-object) ;;
     *) migration_error "Refusing a write to the MinIO source"; return 1 ;;
   esac
-  aws --endpoint-url "$source_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@" 9>&-
+  aws --endpoint-url "$source_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@"
 )
 
 destination_s3api() {
-  aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@" 9>&-
+  aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 s3api "$@"
 }
 
 # Save JSON records rather than shell words: artifact keys may contain spaces.
@@ -93,7 +91,7 @@ copy_migration_objects() {
     upload+=(--metadata "$(jq -c '.Metadata // {}' "$migration_work/metadata.json")")
     # High-level cp automatically uses multipart uploads for large artifacts.
     aws --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 120 \
-      s3 cp "${upload[@]}" 9>&-
+      s3 cp "${upload[@]}"
     destination_s3api get-object --bucket "$bucket_name" --key "$key" \
       "$migration_work/destination-object" >"$migration_work/destination-metadata.json"
     source_hash=$(sha256sum <"$migration_work/source-object")
@@ -124,7 +122,7 @@ copy_migration_objects() {
 stop_migration_process() {
   local pid=$1 watchdog status=0
   kill "$pid" 2>/dev/null || true
-  (sleep 30; kill -KILL "$pid" 2>/dev/null) 9>&- &
+  (sleep 30; kill -KILL "$pid" 2>/dev/null) &
   watchdog=$!
   wait "$pid" || status=$?
   kill "$watchdog" 2>/dev/null || true
@@ -138,13 +136,12 @@ migration_cleanup() {
   if [[ -n "$migration_source_pid" ]]; then stop_migration_process "$migration_source_pid" || true; fi
   if [[ -n "$migration_server_pid" ]]; then stop_migration_process "$migration_server_pid" || true; fi
   if ((status != 0)); then
-    echo "Migration failed (exit $status). Original MinIO data retained. Keep Builder stopped; fix the error and restart SeaweedFS to resume. Logs: $migration_dir" >&2
+    echo "Migration failed (exit $status). Original MinIO data retained. Keep Builder stopped; fix the error and retry the failed package installation. Logs: $migration_dir" >&2
     if [[ "$migration_started" == true ]]; then
       printf 'Migration failed with exit status %s at %s\n' "$status" "$(date -u +%FT%TZ)" >"$migration_dir/failed"
     fi
   fi
   if [[ -n "$migration_work" ]]; then rm -rf "${migration_work:?}"; fi
-  rm -f "$migration_dir/server.pid" "$migration_dir/source.pid"
   exit "$status"
 }
 
@@ -157,11 +154,10 @@ start_migration_source() {
     export MINIO_ROOT_USER="$source_key_id" MINIO_ROOT_PASSWORD="$source_secret_key"
     export MINIO_ACCESS_KEY="$source_key_id" MINIO_SECRET_KEY="$source_secret_key"
     export MINIO_BROWSER=off
-    exec minio --quiet --config-dir "$migration_work/minio-config" server \
+    exec "$minio_binary" --quiet --config-dir "$migration_work/minio-config" server \
       --address "127.0.0.1:$source_port" "$legacy_data_path"
-  ) 9>&- >"$migration_dir/minio.log" 2>&1 &
+  ) >"$migration_dir/minio.log" 2>&1 &
   migration_source_pid=$!
-  printf '%s\n' "$migration_source_pid" >"$migration_dir/source.pid"
   for ((attempt=0; attempt<readiness_attempts; attempt++)); do
     if ! kill -0 "$migration_source_pid" 2>/dev/null; then
       migration_error "Temporary MinIO exited; see $migration_dir/minio.log"; return 1
@@ -173,44 +169,54 @@ start_migration_source() {
 }
 
 migrate_artifacts() {
-  local legacy_data_path source_bucket source_endpoint source_port source_key_id source_secret_key
-  local disk_object previous_pid process_file pending=false readiness_attempts readiness_delay
+  local legacy_data_path=/hab/svc/builder-minio/data source_port=19001
+  local source_bucket="" source_endpoint source_key_id source_secret_key minio_package minio_binary
+  local minio_user_config=/hab/user/builder-minio/config/user.toml line previous_pid
+  local pending=false readiness_attempts readiness_delay
   migration_server_pid="" migration_source_pid="" migration_work="" migration_count=0 migration_started=false
-  legacy_data_path=$(jq -er '.migration.legacy_data_path | strings | select(length > 0)' "$service_config")
-  source_bucket=$(jq -r '.migration.source_bucket // ""' "$service_config")
-  if [[ -z "$source_bucket" ]]; then source_bucket=$bucket_name; fi
-  if [[ "$source_bucket" == */* || "$source_bucket" == "." || "$source_bucket" == ".." ]]; then
-    migration_error "Invalid legacy MinIO bucket name"; return 1
+  if [[ ! -d /hab/svc/builder-minio || ! -d "$legacy_data_path" ]]; then
+    echo "No legacy MinIO service data to migrate."
+    return
   fi
-  disk_object=""
-  if [[ -d "$legacy_data_path/$source_bucket" ]]; then
-    disk_object=$(find "$legacy_data_path/$source_bucket" -type f -print -quit)
-  fi
-  if [[ -z "$disk_object" ]]; then
-    if [[ -f "$migration_dir/in-progress.json" || -f "$migration_dir/failed" ]]; then
-      migration_error "Migration is incomplete but the original MinIO bucket has no data; restore its data before restarting."
-      return 1
-    fi
-    echo "No legacy MinIO artifact data to migrate."
+  bucket_name=$(jq -r '.bucket_name // ""' "$service_config")
+  if [[ ! -f "$migration_dir/in-progress.json" && ! -f "$migration_dir/failed" ]] &&
+     jq -e --arg bucket "$bucket_name" '
+       .identity.destination_bucket == $bucket and
+       .identity.legacy_data_path == "/hab/svc/builder-minio/data" and
+       (.identity.source_bucket | type == "string" and length > 0) and
+       (.objects | type == "number" and . >= 0 and . == floor)
+     ' "$migration_dir/complete.json" >/dev/null 2>&1; then
+    echo "Artifact migration already completed."
     return
   fi
 
+  # Bucket names are simple quoted TOML strings. Read this root setting as data;
+  # never source user.toml or require a TOML parser in the SeaweedFS dependency tree.
+  if [[ ! -f "$minio_user_config" && -f /hab/svc/builder-minio/user.toml ]]; then
+    minio_user_config=/hab/svc/builder-minio/user.toml
+  fi
+  if [[ ! -r "$minio_user_config" ]]; then
+    migration_error "Cannot read the legacy MinIO user.toml to determine its bucket"; return 1
+  fi
+  local bucket_pattern="^[[:space:]]*bucket_name[[:space:]]*=[[:space:]]*(\"([a-zA-Z0-9._-]+)\"|'([a-zA-Z0-9._-]+)')[[:space:]]*(#.*)?$"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*\[ ]]; then break; fi
+    if [[ "$line" =~ $bucket_pattern ]]; then
+      source_bucket=${BASH_REMATCH[2]}${BASH_REMATCH[3]}
+      break
+    fi
+  done <"$minio_user_config"
+  if [[ -z "$source_bucket" || "$source_bucket" == "." || "$source_bucket" == ".." ]]; then
+    migration_error "Legacy MinIO user.toml has no valid root bucket_name setting"; return 1
+  fi
+  if [[ ! -d "$legacy_data_path/$source_bucket" ]]; then
+    echo "No legacy MinIO artifact bucket to migrate."
+    return
+  fi
+
+  load_config
   mkdir -p "$migration_dir"
   chmod 0700 "$migration_dir"
-  exec 9>"$migration_dir/migration.lock"
-  echo "Waiting for any active artifact migration to finish."
-  flock 9
-  # Ordinary failures/TERM clean up their own children. After a forced kill,
-  # refuse to open storage still used by a recorded temporary process.
-  for process_file in "$migration_dir/source.pid" "$migration_dir/server.pid"; do
-    if [[ -f "$process_file" ]]; then
-      read -r previous_pid _ <"$process_file" || previous_pid=""
-      if [[ "$previous_pid" =~ ^[0-9]+$ ]] && kill -0 "$previous_pid" 2>/dev/null; then
-        migration_error "A previous temporary process may still be running; inspect $process_file and stop it before retrying."
-        return 1
-      fi
-    fi
-  done
   if [[ -f "$migration_pid_file" ]]; then
     previous_pid=$(cat "$migration_pid_file")
     if kill -0 "$previous_pid" 2>/dev/null; then
@@ -235,7 +241,6 @@ migrate_artifacts() {
   fi
   readiness_attempts=$(jq -r '.readiness_attempts' "$service_config")
   readiness_delay=$(jq -r '.readiness_delay_seconds' "$service_config")
-  source_port=$(jq -er '.migration.source_port | numbers | select(. > 0 and . < 65536 and . == floor)' "$service_config")
   source_endpoint="http://127.0.0.1:$source_port"
   if [[ "$source_port" == "$bind_port" ]]; then
     migration_error "Temporary MinIO and SeaweedFS must use separate ports"; return 1
@@ -247,9 +252,8 @@ migrate_artifacts() {
   mkdir -p "$migration_data"/{master,volumes,filer}
   chmod 0700 "$migration_data"/{master,volumes,filer}
   (unset debug DEBUG; exec bash "{{pkg.svc_config_install_path}}/server.sh") \
-    9>&- >"$migration_dir/seaweedfs.log" 2>&1 &
+    >"$migration_dir/seaweedfs.log" 2>&1 &
   migration_server_pid=$!
-  printf '%s\n' "$migration_server_pid" >"$migration_dir/server.pid"
   sleep 1
   if ! kill -0 "$migration_server_pid" 2>/dev/null; then
     migration_error "Temporary SeaweedFS exited; see $migration_dir/seaweedfs.log"; return 1
@@ -264,6 +268,13 @@ migrate_artifacts() {
   migration_started=true
   migration_identity >"$migration_dir/in-progress.json"
   rm -f "$migration_dir/failed"
+  if ! minio_package=$(hab pkg path core/minio 2>/dev/null); then
+    migration_error "Migration requires an already installed core/minio package; install it before retrying."; return 1
+  fi
+  minio_binary="$minio_package/bin/minio"
+  if [[ ! -x "$minio_binary" ]]; then
+    migration_error "The installed core/minio binary is missing or not executable"; return 1
+  fi
   start_migration_source
   copy_migration_objects
   stop_migration_process "$migration_source_pid"
