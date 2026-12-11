@@ -28,5 +28,13 @@ do_before() {
 
 do_unpack() { return 0; }
 do_build() { return 0; }
-do_install() { return 0; }
+do_install() {
+  # Install hooks have a separate configuration rendering phase in Habitat.
+  mkdir -p "$pkg_prefix/config_install"
+  cp "$PLAN_CONTEXT"/config/* "$pkg_prefix/config_install/"
+  sed 's/pkg.svc_config_path/pkg.svc_config_install_path/g' \
+    "$PLAN_CONTEXT/config/hook-helper.sh" >"$pkg_prefix/config_install/hook-helper.sh"
+  sed 's/pkg.svc_config_path/pkg.svc_config_install_path/g' \
+    "$PLAN_CONTEXT/hooks/run" >"$pkg_prefix/config_install/server.sh"
+}
 do_strip() { return 0; }
