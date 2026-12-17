@@ -170,9 +170,10 @@ start_migration_source() {
 
 migrate_artifacts() {
   local legacy_data_path=/hab/svc/builder-minio/data source_port=19001
-  local source_bucket="" source_endpoint source_key_id source_secret_key minio_package minio_binary
+  local source_bucket="" source_endpoint source_key_id source_secret_key minio_binary candidate
   local minio_user_config=/hab/user/builder-minio/config/user.toml line previous_pid
   local pending=false readiness_attempts readiness_delay
+  local -a minio_candidates=()
   migration_server_pid="" migration_source_pid="" migration_work="" migration_count=0 migration_started=false
   if [[ ! -d /hab/svc/builder-minio || ! -d "$legacy_data_path" ]]; then
     echo "No legacy MinIO service data to migrate."
@@ -268,13 +269,15 @@ migrate_artifacts() {
   migration_started=true
   migration_identity >"$migration_dir/in-progress.json"
   rm -f "$migration_dir/failed"
-  if ! minio_package=$(hab pkg path core/minio 2>/dev/null); then
-    migration_error "Migration requires an already installed core/minio package; install it before retrying."; return 1
+  # Inspect the installed package tree directly; invoking hab here can inherit
+  # root's HOME even though this hook runs as the service account.
+  for candidate in /hab/pkgs/core/minio/*/*/bin/minio; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then minio_candidates+=("$candidate"); fi
+  done
+  if ((${#minio_candidates[@]} == 0)); then
+    migration_error "Migration requires an executable core/minio under /hab/pkgs/core/minio/<version>/<release>/bin/minio; install or repair it before retrying."; return 1
   fi
-  minio_binary="$minio_package/bin/minio"
-  if [[ ! -x "$minio_binary" ]]; then
-    migration_error "The installed core/minio binary is missing or not executable"; return 1
-  fi
+  minio_binary=$(printf '%s\n' "${minio_candidates[@]}" | LC_ALL=C sort -V | tail -n 1)
   start_migration_source
   copy_migration_objects
   stop_migration_process "$migration_source_pid"
