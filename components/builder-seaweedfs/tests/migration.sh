@@ -11,8 +11,9 @@ cleanup() {
 }
 trap cleanup EXIT
 export FAKE_S3="$work/s3"
-mkdir -p "$work/bin" "$FAKE_S3" "$work/config" "$work/data" "$work/minio-package/bin"
-export FAKE_MINIO_PACKAGE="$work/minio-package"
+mkdir -p "$work/bin" "$FAKE_S3" "$work/config" "$work/data"
+minio_pkg_root=$work/minio-pkgs
+minio_package=$minio_pkg_root/2025-09-07T16-13-09Z/20260715151914
 cat >"$work/bin/aws" <<'FAKE_AWS'
 #!/bin/bash
 # Filesystem-backed S3 boundary for deterministic install-hook failure tests.
@@ -100,24 +101,23 @@ case "$operation" in
 esac
 FAKE_AWS
 chmod +x "$work/bin/aws"
-cat >"$work/minio-package/bin/minio" <<'MINIO'
+cat >"$work/minio" <<'MINIO'
 #!/bin/bash
 set -euo pipefail
 trap 'rm -f "$FAKE_S3/minio.running"; exit 0' TERM
 jq -n --arg key "$MINIO_ROOT_USER" --arg secret "$MINIO_ROOT_PASSWORD" '{key: $key, secret: $secret}' >"$FAKE_S3/minio-credentials.json"
 touch "$FAKE_S3/minio.running"
 echo started >>"$FAKE_S3/minio-starts"
+printf '%s\n' "${0%/bin/minio}" >>"$FAKE_S3/minio-packages"
 while true; do sleep 0.05; done
 MINIO
-chmod +x "$work/minio-package/bin/minio"
+chmod +x "$work/minio"
 cat >"$work/bin/hab" <<'HAB'
 #!/bin/bash
-set -euo pipefail
-[[ "$*" == "pkg path core/minio" ]] || exit 99
-echo lookup >>"$FAKE_S3/hab.requests"
-mode=$(cat "$FAKE_S3/mode")
-[[ "$mode" != missing-minio ]] || exit 1
-if [[ "$mode" == missing-binary ]]; then printf '%s\n' "$FAKE_MINIO_PACKAGE/missing"; else printf '%s\n' "$FAKE_MINIO_PACKAGE"; fi
+# The install hook must not invoke the Habitat CLI to discover MinIO.
+echo unexpected >>"$FAKE_S3/hab.requests"
+echo 'Unexpected Habitat CLI call during migration' >&2
+exit 99
 HAB
 chmod +x "$work/bin/hab"
 export PATH="$work/bin:$PATH"
@@ -132,6 +132,7 @@ sed -e "s|{{pkg.svc_config_install_path}}|$work/config|g" \
   -e "s|{{pkg.svc_data_path}}|$work/data|g" \
   -e "s|{{pkg.svc_pid_file}}|$work/PID|g" \
   -e "s|/hab/svc/builder-minio|$work/legacy|g" \
+  -e "s|/hab/pkgs/core/minio|$minio_pkg_root|g" \
   -e "s|/hab/user/builder-minio/config/user.toml|$work/minio-user.toml|g" \
   "$component/habitat/hooks/install" >"$work/install"
 sed -e "s|{{pkg.svc_config_path}}|$work/config|g" \
@@ -147,9 +148,16 @@ SERVER
 printf '{}\n' >"$work/config/s3.json"
 
 reset_case() {
-  rm -rf "${work:?}/var"
+  rm -rf "${work:?}/var" "$minio_pkg_root"
+  mkdir -p "$minio_package/bin"
+  cp "$work/minio" "$minio_package/bin/minio"
+  case "$1" in
+    missing-minio) rm -rf "$minio_pkg_root" ;;
+    missing-binary) rm "$minio_package/bin/minio" ;;
+    non-executable) chmod -x "$minio_package/bin/minio" ;;
+  esac
   rm -f "$FAKE_S3/requests" "$FAKE_S3/source-lists" "$FAKE_S3/destination-lists" \
-    "$FAKE_S3/paused" "$FAKE_S3/release" "$FAKE_S3/minio-starts" "$FAKE_S3/hab.requests"
+    "$FAKE_S3/paused" "$FAKE_S3/release" "$FAKE_S3/minio-starts" "$FAKE_S3/minio-packages" "$FAKE_S3/hab.requests"
   mkdir -p "$work/legacy/data/artifacts"
   printf '%s\n' 'bucket_name = "artifacts"' >"$work/minio-user.toml"
   printf 'original MinIO disk data\n' >"$work/legacy/data/artifacts/object"
@@ -178,12 +186,12 @@ expect_failure() {
   grep -q 'Original MinIO data retained' "$work/output"
 }
 
-echo '--- Successful migration: pagination, distinct credentials, binary data, unusual keys, metadata, empty objects'
+echo '--- Successful migration: inherited root HOME, pagination, credentials, binary data, metadata'
 reset_case success
 bash "$work/init" >"$work/output" 2>&1
 [[ ! -f "$work/var/migration/complete.json" && ! -f "$FAKE_S3/requests" ]]
 before=$(sha256sum <"$FAKE_S3/source.json")
-bash "$work/install" >"$work/output" 2>&1
+HOME=/root bash "$work/install" >"$work/output" 2>&1
 bash "$work/init" >>"$work/output" 2>&1
 [[ "$before" == "$(sha256sum <"$FAKE_S3/source.json")" ]]
 jq -e '.objects == 3' "$work/var/migration/complete.json" >/dev/null
@@ -194,6 +202,7 @@ jq -e '.objects == 3' "$work/var/migration/complete.json" >/dev/null
 echo '--- Repeat upgrades skip migration and do not overwrite newer SeaweedFS data'
 before=$(sha256sum <"$FAKE_S3/destination.json")
 printf 'missing-minio\n' >"$FAKE_S3/mode"
+rm -rf "$minio_pkg_root"
 rm -f "$work/minio-user.toml"
 jq '.key_id = "" | .secret_key = ""' "$work/config/service.json" >"$work/next.json"
 mv "$work/next.json" "$work/config/service.json"
@@ -207,16 +216,35 @@ bash "$work/install" >"$work/output" 2>&1
 [[ $(jq length "$FAKE_S3/destination.json") == 0 ]]
 [[ $(wc -l <"$FAKE_S3/minio-starts") == 1 ]]
 
-for mode in source-unavailable upload-failure corrupt-copy missing-minio missing-binary; do
+for mode in source-unavailable upload-failure corrupt-copy missing-minio missing-binary non-executable; do
   echo "--- Failure and retry: $mode"
   reset_case "$mode"
   before=$(sha256sum <"$FAKE_S3/source.json")
   expect_failure
   [[ "$before" == "$(sha256sum <"$FAKE_S3/source.json")" ]]
   printf 'success\n' >"$FAKE_S3/mode"
+  mkdir -p "$minio_package/bin"
+  cp "$work/minio" "$minio_package/bin/minio"
+  chmod +x "$minio_package/bin/minio"
   bash "$work/install" >"$work/output" 2>&1
   [[ -f "$work/var/migration/complete.json" && ! -f "$work/var/migration/failed" ]]
 done
+
+echo '--- Select newest executable version/release and skip incomplete installations'
+reset_case success
+for package in \
+  "$minio_pkg_root/2024-01-01T00-00-00Z/20990101000000" \
+  "$minio_pkg_root/2026-01-01T00-00-00Z/20260101000000" \
+  "$minio_pkg_root/2026-01-01T00-00-00Z/20260101000001" \
+  "$minio_pkg_root/2027-01-01T00-00-00Z/20270101000000"; do
+  mkdir -p "$package/bin"
+  cp "$work/minio" "$package/bin/minio"
+done
+chmod -x "$minio_pkg_root/2027-01-01T00-00-00Z/20270101000000/bin/minio"
+mkdir -p "$minio_pkg_root/2028-01-01T00-00-00Z/20280101000000/bin"
+HOME=/root bash "$work/install" >"$work/output" 2>&1
+[[ "$(cat "$FAKE_S3/minio-packages")" == "$minio_pkg_root/2026-01-01T00-00-00Z/20260101000001" ]]
+[[ ! -f "$FAKE_S3/hab.requests" ]]
 
 echo '--- Concurrent source writes prevent cutover'
 reset_case changed-source
